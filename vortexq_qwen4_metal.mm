@@ -691,7 +691,7 @@ int main(int argc, char** argv) {
         std::string prompt = "Explain how a Mixture-of-Experts language model works in 3 concise sentences.";
         std::string vision_path, image_path;
         int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512;
-        bool raw_prompt = false;
+        bool raw_prompt = false, daemon_mode = false;
 
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
@@ -703,6 +703,7 @@ int main(int argc, char** argv) {
             else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
             else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
             else if (a == "--raw") raw_prompt = true;
+            else if (a == "--daemon") daemon_mode = true;
         }
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1222,6 +1223,128 @@ int main(int argc, char** argv) {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
         };
+
+        // Persistent daemon mode for server.py (same stdin/stdout protocol as CUDA vortexq_qwen4)
+        auto run_request = [&](const std::string& req_prompt, const std::string& req_img, int req_max_tok, bool stream_hex) {
+            // Reset recurrent states & PLE history
+            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                if (!layers[l].is_full_attn) {
+                    memset(la_state[l].contents, 0, (size_t)num_slots * Q4_LA_VH * 128 * 128 * 4);
+                    memset(la_conv_st[l].contents, 0, (size_t)num_slots * 3 * Q4_LA_QKV * 4);
+                }
+            }
+            memset(b_ple_conv_st.contents, 0, (size_t)num_slots * 9 * Q4_HCH * 4);
+            hist[0] = eos; hist[1] = eos; hist[2] = eos;
+
+            double vis_ms = 0.0;
+            int r_nvis = 0;
+            if (!req_img.empty() && req_img != "-" && vision.loaded) {
+                auto t_v0 = std::chrono::steady_clock::now();
+                b_vis_embeds = vision.encode_image(dev, queue, req_img, max_edge, &r_nvis);
+                vis_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_v0).count() * 1000.0;
+            }
+
+            std::vector<int> r_ids, r_vmap;
+            auto r_push = [&](int id, int vidx = -1) { r_ids.push_back(id); r_vmap.push_back(vidx); };
+            auto r_str = [&](const std::string& s) { for (int id : tok.encode(s)) r_push(id, -1); };
+            if (!raw_prompt && im_start >= 0 && im_end >= 0) {
+                r_push(im_start); r_str("system\nYou are a helpful, concise assistant."); r_push(im_end); r_str("\n");
+                r_push(im_start); r_str("user\n");
+                if (r_nvis > 0) {
+                    r_push(vis_start);
+                    for (int v = 0; v < r_nvis; ++v) r_push(img_pad, v);
+                    r_push(vis_end);
+                }
+                r_str(req_prompt); r_push(im_end); r_str("\n");
+                r_push(im_start); r_str("assistant\n");
+            } else {
+                r_str(req_prompt);
+            }
+
+            auto t_pf0 = std::chrono::steady_clock::now();
+            size_t n_p = r_ids.size();
+            id<MTLBuffer> b_tok_a = mkbuf(n_p * 4);
+            id<MTLBuffer> b_pos_a = mkbuf(n_p * 4);
+            id<MTLBuffer> b_ple_a = mkbuf(n_p * Q4_H * 2);
+            int* tp = (int*)b_tok_a.contents;
+            int* pp = (int*)b_pos_a.contents;
+            uint16_t* ep = (uint16_t*)b_ple_a.contents;
+            for (size_t i = 0; i < n_p; ++i) {
+                tp[i] = r_ids[i]; pp[i] = (int)i;
+                fill_ple_into(r_ids[i], ep + i * Q4_H);
+            }
+            {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (size_t i = 0; i < n_p; ++i) {
+                    encode_token_step(enc, b_tok_a, i * 4, b_pos_a, i * 4,
+                                      b_ple_a, i * Q4_H * 2, r_vmap[i], (i + 1 == n_p));
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            int r_pos = (int)n_p;
+            int r_next = *(int*)b_token_id.contents;
+            double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+
+            auto t_dec0 = std::chrono::steady_clock::now();
+            int gen = 0;
+            for (int step = 0; step < req_max_tok && r_pos < max_ctx; ++step) {
+                if (r_next == (int)hdr.eos_token_id || r_next == im_end) break;
+                std::string piece = tok.decode_token(r_next);
+                if (stream_hex) {
+                    fputs("TOK ", stdout);
+                    for (unsigned char c : piece) fprintf(stdout, "%02x", c);
+                    fputc('\n', stdout);
+                    fflush(stdout);
+                } else {
+                    fwrite(piece.data(), 1, piece.size(), stdout);
+                    fflush(stdout);
+                }
+                gen++;
+                if (step + 1 < req_max_tok && r_pos < max_ctx) {
+                    fill_ple_into(r_next, (uint16_t*)b_ple_emb.contents);
+                    *(int*)b_token_id.contents = r_next;
+                    *(int*)b_pos.contents = r_pos++;
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_token_step(enc, b_token_id, 0, b_pos, 0, b_ple_emb, 0, -1, true);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    r_next = *(int*)b_token_id.contents;
+                }
+            }
+            double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+            if (stream_hex) {
+                fprintf(stdout, "DONE %zu %.2f %d %.2f %.2f\n", n_p, pf_s * 1000.0, gen, dec_s * 1000.0, vis_ms);
+                fflush(stdout);
+            } else {
+                fprintf(stderr,
+                        "\n\n[VortexQ Metal Qwen4-35B-A3B] prompt=%zu tok (%.3fs, %.1f tok/s) | decode=%d tok (%.3fs, %.2f tok/s)\n",
+                        n_p, pf_s, (double)n_p / std::max(pf_s, 1e-6),
+                        gen, dec_s, (double)gen / std::max(dec_s, 1e-6));
+            }
+        };
+
+        if (daemon_mode) {
+            double used_gib = (double)(file_size + kv_alloc_bytes + (vision.loaded ? 451000000ULL : 0ULL)) / (1024.0*1024.0*1024.0);
+            double tot_gib = (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0);
+            fprintf(stdout, "READY %.2f %.2f\n", used_gib, tot_gib);
+            fflush(stdout);
+            char line[4096];
+            while (fgets(line, sizeof(line), stdin)) {
+                int req_n = 256;
+                char img_buf[1024] = "-";
+                size_t plen = 0;
+                if (sscanf(line, "%d\t%1023[^\t]\t%zu", &req_n, img_buf, &plen) != 3) continue;
+                std::string req_p(plen, '\0');
+                if (plen > 0 && fread(&req_p[0], 1, plen, stdin) != plen) break;
+                run_request(req_p, std::string(img_buf), req_n, true);
+            }
+            return 0;
+        }
 
         // Pipelined Prefill: ALL prompt tokens encoded into a SINGLE command buffer (0 per-token CPU stalls!)
         auto t_pf0 = std::chrono::steady_clock::now();
