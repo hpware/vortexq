@@ -1118,7 +1118,7 @@ int main(int argc, char** argv) {
     std::string prompt = "Explain in 3 concise sentences how a 35-billion-parameter MoE model runs on a 12GB GPU.";
     std::string vision_path, image_path;
     int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512;
-    bool raw_prompt = false;
+    bool raw_prompt = false, daemon_mode = false;
 
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -1130,6 +1130,7 @@ int main(int argc, char** argv) {
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
         else if (a == "--raw") raw_prompt = true;
+        else if (a == "--daemon") daemon_mode = true;
     }
 
     int fd = open(model_path.c_str(), O_RDONLY);
@@ -1564,7 +1565,118 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec));
     CUDA_CHECK(cudaGraphInstantiate(&exec_dec, g_dec, 0));
 
-    // Prefill
+    auto reset_states = [&]() {
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            if (!layers[l].is_full_attn) {
+                CUDA_CHECK(cudaMemsetAsync(la_state[l], 0, Q4_LA_VH * 128 * 128 * sizeof(float), stream));
+                CUDA_CHECK(cudaMemsetAsync(la_conv_st[l], 0, 3 * Q4_LA_QKV * sizeof(float), stream));
+            }
+        }
+        CUDA_CHECK(cudaMemsetAsync(ple_conv_st, 0, 9 * Q4_HCH * sizeof(float), stream));
+        hist[0] = eos; hist[1] = eos; hist[2] = eos;
+    };
+
+    auto run_request = [&](const std::string& req_prompt, const std::string& req_img, int req_max_tok, bool stream_hex) {
+        reset_states();
+        half* req_vis = nullptr;
+        int req_nvis = 0;
+        double vis_ms = 0.0;
+        if (!req_img.empty() && req_img != "-" && vision.loaded) {
+            auto t_v0 = std::chrono::steady_clock::now();
+            if (vision.encode_image(req_img, max_edge, &req_vis, &req_nvis, stream)) {
+                vis_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_v0).count() * 1000.0;
+            }
+        }
+        std::vector<int> r_ids, r_vmap;
+        auto ptok = [&](int id, int vi = -1) { r_ids.push_back(id); r_vmap.push_back(vi); };
+        auto pstr = [&](const std::string& s) { for (int id : tok.encode(s)) ptok(id, -1); };
+        if (!raw_prompt && im_start >= 0 && im_end >= 0) {
+            ptok(im_start); pstr("system\nYou are a helpful, concise assistant."); ptok(im_end); pstr("\n");
+            ptok(im_start); pstr("user\n");
+            if (req_nvis > 0) { ptok(vis_start); for (int v = 0; v < req_nvis; ++v) ptok(img_pad, v); ptok(vis_end); }
+            pstr(req_prompt); ptok(im_end); pstr("\n");
+            ptok(im_start); pstr("assistant\n");
+        } else {
+            if (req_nvis > 0) { ptok(vis_start); for (int v = 0; v < req_nvis; ++v) ptok(img_pad, v); ptok(vis_end); }
+            pstr(req_prompt);
+        }
+
+        auto t_pf0 = std::chrono::steady_clock::now();
+        int pos = 0;
+        for (size_t i = 0; i < r_ids.size() && pos < max_ctx; ++i) {
+            int tid = r_ids[i], vidx = r_vmap[i];
+            upload_ple_for_token(tid);
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
+            if (vidx >= 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_cur_vis_emb, req_vis + (size_t)vidx * Q4_H, Q4_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch(exec_pf_vis, stream));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch((i + 1 == r_ids.size()) ? exec_dec : exec_pf, stream));
+            }
+            pos++;
+        }
+        int next_tok = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+        if (req_vis) cudaFree(req_vis);
+
+        auto t_dec0 = std::chrono::steady_clock::now();
+        int generated = 0;
+        for (int step = 0; step < req_max_tok && pos < max_ctx; ++step) {
+            if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
+            std::string piece = tok.decode_token(next_tok);
+            if (stream_hex) {
+                fputs("T ", stdout);
+                for (unsigned char c : piece) fprintf(stdout, "%02x", c);
+                fputc('\n', stdout);
+                fflush(stdout);
+            } else {
+                fwrite(piece.data(), 1, piece.size(), stdout);
+                fflush(stdout);
+            }
+            generated++;
+            if (step + 1 < req_max_tok && pos < max_ctx) {
+                upload_ple_for_token(next_tok);
+                CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+                CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                pos++;
+            }
+        }
+        double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+        if (stream_hex) {
+            fprintf(stdout, "DONE %zu %.2f %d %.2f %.2f\n", r_ids.size(), pf_s * 1000.0, generated, dec_s * 1000.0, vis_ms);
+            fflush(stdout);
+        } else {
+            fprintf(stderr,
+                    "\n\n[VortexQ Qwen4-35B-A3B] prompt=%zu tok (%.3fs, %.1f tok/s) | decode=%d tok (%.3fs, %.2f tok/s)\n",
+                    r_ids.size(), pf_s, (double)r_ids.size() / std::max(pf_s, 1e-6),
+                    generated, dec_s, (double)generated / std::max(dec_s, 1e-6));
+        }
+    };
+
+    if (daemon_mode) {
+        fprintf(stdout, "READY %.2f %.2f\n",
+                (double)(total_b - free_b) / (1024.0*1024.0*1024.0),
+                (double)total_b / (1024.0*1024.0*1024.0));
+        fflush(stdout);
+        char line[4096];
+        while (fgets(line, sizeof(line), stdin)) {
+            int req_n = 256;
+            char img_buf[1024] = "-";
+            size_t plen = 0;
+            if (sscanf(line, "%d\t%1023[^\t]\t%zu", &req_n, img_buf, &plen) != 3) continue;
+            std::string req_p(plen, '\0');
+            if (plen > 0 && fread(&req_p[0], 1, plen, stdin) != plen) break;
+            run_request(req_p, std::string(img_buf), req_n, true);
+        }
+        return 0;
+    }
+
+    // Single-shot mode (uses already-encoded image if provided)
     auto t_pf0 = std::chrono::steady_clock::now();
     int pos = 0;
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
@@ -1586,7 +1698,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
 
-    // Decode
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
     for (int step = 0; step < max_tokens && pos < max_ctx; ++step) {
