@@ -54,6 +54,13 @@ def hadamard_matrix_256(device: torch.device) -> torch.Tensor:
     return h * (1.0 / 16.0)
 
 
+def hadamard_matrix_128(device: torch.device) -> torch.Tensor:
+    h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+    for _ in range(7):
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return h * (1.0 / math.sqrt(128.0))
+
+
 def hadamard_sym16(device: torch.device) -> torch.Tensor:
     """16 signed Walsh-Hadamard-8 symmetry vectors [+H_8, -H_8] of shape [16, 8]."""
     h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
@@ -68,6 +75,15 @@ def apply_rht_256(w: torch.Tensor, signs: torch.Tensor, h256: torch.Tensor) -> t
     assert k % BLOCK_H == 0, f"K={k} must be a multiple of {BLOCK_H}"
     y = w.float().reshape(-1, k // BLOCK_H, BLOCK_H)
     y = (y * signs) @ h256
+    return y.reshape(orig_shape)
+
+
+def apply_rht_128(w: torch.Tensor, signs128: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+    orig_shape = w.shape
+    k = orig_shape[-1]
+    assert k % 128 == 0, f"K={k} must be a multiple of 128"
+    y = w.float().reshape(-1, k // 128, 128)
+    y = (y * signs128) @ h128
     return y.reshape(orig_shape)
 
 
@@ -198,8 +214,12 @@ def compress_matrix(
     """Compress [M, K] weight matrix to VortexQ v2 bytes (TYPE_VQ15 / TYPE_VQ2 / TYPE_VQ4)."""
     dev = cb4.device
     m, k = w.shape
-    assert k % BLOCK_H == 0 and k % GROUP_SIZE == 0, f"Shape {(m, k)} incompatible with block {BLOCK_H}"
-    w_rot = apply_rht_256(w.to(dev, dtype=torch.float32), signs, h256)
+    assert k % GROUP_SIZE == 0, f"Shape {(m, k)} incompatible with group size {GROUP_SIZE}"
+    if k % BLOCK_H == 0:
+        w_rot = apply_rht_256(w.to(dev, dtype=torch.float32), signs, h256)
+    else:
+        h128 = hadamard_matrix_128(dev)
+        w_rot = apply_rht_128(w.to(dev, dtype=torch.float32), signs[:128], h128)
     w_orig_energy = float((w_rot * w_rot).sum().item())
     n_groups = k // GROUP_SIZE
 
