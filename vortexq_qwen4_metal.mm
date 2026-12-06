@@ -729,36 +729,9 @@ int main(int argc, char** argv) {
         BPETokenizer tok;
         tok.load(mapped + hdr.tokenizer_offset);
 
-        // Quantize codebooks (cb4 & cb8) to int8 for dp4a-style Metal GEMVs
-        const uint16_t* cb4_raw = (const uint16_t*)(mapped + hdr.codebook_offset);
-        float cb4_f[1024], cb4_max = 0.0f;
-        for (int i = 0; i < 1024; ++i) { cb4_f[i] = fp16_to_f32(cb4_raw[i]); cb4_max = std::max(cb4_max, std::fabs(cb4_f[i])); }
-        float cb4_scale = cb4_max / 127.0f;
-        id<MTLBuffer> b_cb4_i1 = [dev newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
-        uint32_t* cb4_p = (uint32_t*)b_cb4_i1.contents;
-        for (int i = 0; i < 256; ++i) {
-            uint32_t w = 0;
-            for (int j = 0; j < 4; ++j) w |= ((uint32_t)(std::max(-127, std::min(127, (int)std::lrintf(cb4_f[i*4+j]/cb4_scale))) & 0xFF)) << (j*8);
-            cb4_p[i] = w;
-        }
-
-        const uint16_t* cb8_raw = (const uint16_t*)(mapped + hdr.codebook_offset + 3072);
-        float cb8_f[2048], cb8_max = 0.0f;
-        for (int i = 0; i < 2048; ++i) { cb8_f[i] = fp16_to_f32(cb8_raw[i]); cb8_max = std::max(cb8_max, std::fabs(cb8_f[i])); }
-        float cb8_scale = cb8_max / 127.0f;
-        id<MTLBuffer> b_cb8_i2 = [dev newBufferWithLength:256 * 8 options:MTLResourceStorageModeShared];
-        uint32_t* cb8_p = (uint32_t*)b_cb8_i2.contents;
-        for (int i = 0; i < 256; ++i) {
-            uint32_t w0 = 0, w1 = 0;
-            for (int j = 0; j < 4; ++j) {
-                w0 |= ((uint32_t)(std::max(-127, std::min(127, (int)std::lrintf(cb8_f[i*8+j]/cb8_scale))) & 0xFF)) << (j*8);
-                w1 |= ((uint32_t)(std::max(-127, std::min(127, (int)std::lrintf(cb8_f[i*8+j+4]/cb8_scale))) & 0xFF)) << (j*8);
-            }
-            cb8_p[i * 2 + 0] = w0; cb8_p[i * 2 + 1] = w1;
-        }
-
         uint64_t cb4_h2_off = hdr.codebook_offset;
         uint64_t signs_off = hdr.codebook_offset + 2048;
+        uint64_t cb8_h4_off = hdr.codebook_offset + 3072;
 
         uint64_t dir_len = 0; memcpy(&dir_len, mapped + hdr.dir_offset, 8);
         auto metas = parse_tensor_dir_json((const char*)(mapped + hdr.dir_offset + 8), (size_t)dir_len);
@@ -834,26 +807,26 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> pso_vis_emb = make_pso(dev, lib, "vision_embed_hc4_kernel");
         id<MTLComputePipelineState> pso_gnorm = make_pso(dev, lib, "qwen4_group_rmsnorm_kernel");
         id<MTLComputePipelineState> pso_hnorm = make_pso(dev, lib, "qwen4_head_rmsnorm_kernel");
-        id<MTLComputePipelineState> pso_rht = make_pso(dev, lib, "rht256_i8_kernel");
-        id<MTLComputePipelineState> pso_hc_silu = make_pso(dev, lib, "hc_silu_div4_rht256_i8_kernel");
+        id<MTLComputePipelineState> pso_rht = make_pso(dev, lib, "rht256_h4_kernel");
+        id<MTLComputePipelineState> pso_hc_silu = make_pso(dev, lib, "hc_silu_div4_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_hc_mix = make_pso(dev, lib, "hc_mix_kernel");
         id<MTLComputePipelineState> pso_hc_injw = make_pso(dev, lib, "hc_inject_weights_kernel");
         id<MTLComputePipelineState> pso_hc_add = make_pso(dev, lib, "hc_inject_add_kernel");
         id<MTLComputePipelineState> pso_ple_gate = make_pso(dev, lib, "ple_gate_kernel");
         id<MTLComputePipelineState> pso_ple_conv = make_pso(dev, lib, "ple_dilated_conv_add_kernel");
         id<MTLComputePipelineState> pso_fp16 = make_pso(dev, lib, "fp16_gemv_kernel");
-        id<MTLComputePipelineState> pso_vq4_h = make_pso(dev, lib, "vq4_i8_gemv_h_kernel");
-        id<MTLComputePipelineState> pso_vq4_f = make_pso(dev, lib, "vq4_i8_gemv_f_kernel");
+        id<MTLComputePipelineState> pso_vq4_h = make_pso(dev, lib, "vq4_h4_gemv_h_kernel");
+        id<MTLComputePipelineState> pso_vq4_f = make_pso(dev, lib, "vq4_h4_gemv_f_kernel");
         id<MTLComputePipelineState> pso_la_conv = make_pso(dev, lib, "la_conv1d_silu_kernel");
         id<MTLComputePipelineState> pso_gdr = make_pso(dev, lib, "gated_delta_rule_kernel");
         id<MTLComputePipelineState> pso_split_qg = make_pso(dev, lib, "split_q_gate_kernel");
         id<MTLComputePipelineState> pso_rope_kv = make_pso(dev, lib, "qwen4_rope_kv_store_i4_kernel");
         id<MTLComputePipelineState> pso_full_attn = make_pso(dev, lib, "qwen4_full_attn_i4_kernel");
         id<MTLComputePipelineState> pso_router = make_pso(dev, lib, "moe_topk8_router_kernel");
-        id<MTLComputePipelineState> pso_moe_vq15 = make_pso(dev, lib, "moe_vq15_i8_kernel");
-        id<MTLComputePipelineState> pso_moe_vq2 = make_pso(dev, lib, "moe_vq2_i8_kernel");
-        id<MTLComputePipelineState> pso_moe_swi = make_pso(dev, lib, "moe_swiglu_rht256_i8_kernel");
-        id<MTLComputePipelineState> pso_sh_swi = make_pso(dev, lib, "shared_swiglu_rht256_i8_kernel");
+        id<MTLComputePipelineState> pso_moe_vq15 = make_pso(dev, lib, "moe_vq15_h4_kernel");
+        id<MTLComputePipelineState> pso_moe_vq2 = make_pso(dev, lib, "moe_vq2_h4_kernel");
+        id<MTLComputePipelineState> pso_moe_swi = make_pso(dev, lib, "moe_swiglu_rht256_h4_kernel");
+        id<MTLComputePipelineState> pso_sh_swi = make_pso(dev, lib, "shared_swiglu_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_moe_comb = make_pso(dev, lib, "moe_combine_kernel");
         id<MTLComputePipelineState> pso_argmax = make_pso(dev, lib, "argmax_kernel");
 
@@ -896,8 +869,8 @@ int main(int argc, char** argv) {
         id<MTLBuffer> b_sh_g = mkbuf(Q4_MOE_I * 2), b_sh_u = mkbuf(Q4_MOE_I * 2), b_sh_o = mkbuf(Q4_H * 2);
         id<MTLBuffer> b_ple_emb = mkbuf(Q4_H * 2), b_ple_k = mkbuf(Q4_HCH * 2), b_ple_kn = mkbuf(Q4_HCH * 2);
         id<MTLBuffer> b_ple_qn = mkbuf(Q4_HCH * 2), b_ple_v = mkbuf(Q4_H * 2), b_ple_gv = mkbuf(Q4_HCH * 2), b_ple_gvn = mkbuf(Q4_HCH * 2);
-        id<MTLBuffer> b_x_i8 = mkbuf(Q4_HCH), b_x_sc = mkbuf((Q4_HCH / 256) * 4);
-        id<MTLBuffer> b_exp_mid_i8 = mkbuf(Q4_TOPK * Q4_MOE_I), b_exp_mid_sc = mkbuf(Q4_TOPK * (Q4_MOE_I / 256) * 4);
+        id<MTLBuffer> b_x_h4 = mkbuf(Q4_HCH * 2);
+        id<MTLBuffer> b_exp_mid_h4 = mkbuf(Q4_TOPK * Q4_MOE_I * 2);
         id<MTLBuffer> b_inj = mkbuf(Q4_HC * 4), b_ab = mkbuf(64 * 4), b_router = mkbuf(Q4_E * 4);
         id<MTLBuffer> b_topk_w = mkbuf(Q4_TOPK * 4), b_topk_ids = mkbuf(Q4_TOPK * 4), b_sh_gl = mkbuf(4);
         id<MTLBuffer> b_logits = mkbuf((size_t)V * 4), b_token_id = mkbuf(4), b_pos = mkbuf(4);
@@ -946,11 +919,10 @@ int main(int argc, char** argv) {
 
         int64_t eos = (int64_t)hdr.eos_token_id;
         int64_t hist[3] = {eos, eos, eos};
-        auto fill_ple_for_token = [&](int tid) {
+        auto fill_ple_into = [&](int tid, uint16_t* dst_all) {
             if (hist[0] == eos) { hist[2] = eos; hist[1] = eos; }
             else { hist[2] = hist[1]; hist[1] = hist[0]; }
             hist[0] = (int64_t)tid;
-            uint16_t* dst_all = (uint16_t*)b_ple_emb.contents;
             for (int ng = 2; ng <= 3; ++ng) {
                 int64_t mixed = hist[0] * ple_mult[0];
                 for (int p = 1; p < ng; ++p) mixed ^= (hist[p] * ple_mult[p]);
@@ -973,35 +945,30 @@ int main(int argc, char** argv) {
             }
         };
 
-        // Single-command-buffer forward pass for one token
-        auto run_token_step = [&](int tid, int pos, int vidx, bool need_logits) -> int {
-            fill_ple_for_token(tid);
-            *(int*)b_token_id.contents = tid;
-            *(int*)b_pos.contents = pos;
-
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
+        // Encode one token forward pass onto an active compute encoder (allows pipelining full prefill in 1 command buffer!)
+        auto encode_token_step = [&](id<MTLComputeCommandEncoder> enc,
+                                     id<MTLBuffer> tok_buf, size_t tok_off,
+                                     id<MTLBuffer> pos_buf, size_t pos_off,
+                                     id<MTLBuffer> ple_buf, size_t ple_off,
+                                     int vidx, bool need_logits) {
             auto enc_vq4_h = [&](const QMatSlice& w, id<MTLBuffer> out_b) {
-                GemvParams gp{w.rows, w.cols, cb4_scale, 0};
+                GemvParams gp{w.rows, w.cols, 1.0f, 0};
                 [enc setComputePipelineState:pso_vq4_h];
                 [enc setBuffer:vxq_buf offset:w.s0_off atIndex:0];
                 [enc setBuffer:vxq_buf offset:w.s1_off atIndex:1];
                 [enc setBuffer:vxq_buf offset:w.i0_off atIndex:2];
                 [enc setBuffer:vxq_buf offset:w.i1_off atIndex:3];
-                [enc setBuffer:b_cb4_i1 offset:0 atIndex:4];
-                [enc setBuffer:b_x_i8 offset:0 atIndex:5];
-                [enc setBuffer:b_x_sc offset:0 atIndex:6];
-                [enc setBuffer:out_b offset:0 atIndex:7];
-                [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                [enc setBuffer:vxq_buf offset:cb4_h2_off atIndex:4];
+                [enc setBuffer:b_x_h4 offset:0 atIndex:5];
+                [enc setBuffer:out_b offset:0 atIndex:6];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((w.rows + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             };
-            auto enc_rht = [&](id<MTLBuffer> xin, int K) {
+            auto enc_rht = [&](id<MTLBuffer> xin, size_t x_off, int K) {
                 [enc setComputePipelineState:pso_rht];
-                [enc setBuffer:xin offset:0 atIndex:0];
+                [enc setBuffer:xin offset:x_off atIndex:0];
                 [enc setBuffer:vxq_buf offset:signs_off atIndex:1];
-                [enc setBuffer:b_x_i8 offset:0 atIndex:2];
-                [enc setBuffer:b_x_sc offset:0 atIndex:3];
+                [enc setBuffer:b_x_h4 offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(K / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             };
             auto enc_gnorm = [&](id<MTLBuffer> xin, uint64_t woff, id<MTLBuffer> xout) {
@@ -1024,13 +991,12 @@ int main(int argc, char** argv) {
             };
             auto enc_hc_mix = [&](const HCSlices& hc, bool compute_inj) {
                 enc_gnorm(b_hc, hc.norm_off, b_hn);
-                enc_rht(b_hn, Q4_HCH);
+                enc_rht(b_hn, 0, Q4_HCH);
                 enc_vq4_h(hc.down, b_hc_down);
                 [enc setComputePipelineState:pso_hc_silu];
                 [enc setBuffer:b_hc_down offset:0 atIndex:0];
                 [enc setBuffer:vxq_buf offset:signs_off atIndex:1];
-                [enc setBuffer:b_x_i8 offset:0 atIndex:2];
-                [enc setBuffer:b_x_sc offset:0 atIndex:3];
+                [enc setBuffer:b_x_h4 offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 enc_vq4_h(hc.up, b_hc_up);
                 [enc setComputePipelineState:pso_hc_mix];
@@ -1055,7 +1021,7 @@ int main(int argc, char** argv) {
                 [enc dispatchThreadgroups:MTLSizeMake(Q4_H / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 [enc setComputePipelineState:pso_embed];
-                [enc setBuffer:b_token_id offset:0 atIndex:0];
+                [enc setBuffer:tok_buf offset:tok_off atIndex:0];
                 [enc setBuffer:vxq_buf offset:d_embed.s0_off atIndex:1];
                 [enc setBuffer:vxq_buf offset:d_embed.i0_off atIndex:2];
                 [enc setBuffer:vxq_buf offset:cb4_h2_off atIndex:3];
@@ -1068,7 +1034,7 @@ int main(int argc, char** argv) {
             for (uint32_t l = 0; l < hdr.num_layers; ++l) {
                 const auto& lw = layers[l];
                 if (l == 1) {
-                    enc_rht(b_ple_emb, Q4_H);
+                    enc_rht(ple_buf, ple_off, Q4_H);
                     enc_vq4_h(ple_kp, b_ple_k);
                     enc_vq4_h(ple_vp, b_ple_v);
                     enc_gnorm(b_ple_k, ple_nk, b_ple_kn);
@@ -1091,7 +1057,7 @@ int main(int argc, char** argv) {
 
                 // Attention HC + Attention
                 enc_hc_mix(lw.ahc, true);
-                enc_rht(b_x, Q4_H);
+                enc_rht(b_x, 0, Q4_H);
                 if (!lw.is_full_attn) {
                     enc_vq4_h(lw.la_qkv, b_qkv_raw);
                     enc_vq4_h(lw.la_z, b_z);
@@ -1114,7 +1080,7 @@ int main(int argc, char** argv) {
                     [enc setBuffer:b_la_o offset:0 atIndex:7];
                     [enc setBytes:&hdr.rms_norm_eps length:4 atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(Q4_LA_VH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    enc_rht(b_la_o, Q4_LA_V);
+                    enc_rht(b_la_o, 0, Q4_LA_V);
                     enc_vq4_h(lw.la_out, b_y);
                 } else {
                     enc_vq4_h(lw.sa_wq, b_sa_qg);
@@ -1142,7 +1108,7 @@ int main(int argc, char** argv) {
                     [enc setBuffer:sa_k_s[l] offset:0 atIndex:4];
                     [enc setBuffer:sa_v_q[l] offset:0 atIndex:5];
                     [enc setBuffer:sa_v_s[l] offset:0 atIndex:6];
-                    [enc setBuffer:b_pos offset:0 atIndex:7];
+                    [enc setBuffer:pos_buf offset:pos_off atIndex:7];
                     [enc setBytes:&hdr.rope_theta length:4 atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(Q4_SA_NH + Q4_SA_NKV, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc setComputePipelineState:pso_full_attn];
@@ -1152,10 +1118,10 @@ int main(int argc, char** argv) {
                     [enc setBuffer:sa_k_s[l] offset:0 atIndex:3];
                     [enc setBuffer:sa_v_q[l] offset:0 atIndex:4];
                     [enc setBuffer:sa_v_s[l] offset:0 atIndex:5];
-                    [enc setBuffer:b_pos offset:0 atIndex:6];
+                    [enc setBuffer:pos_buf offset:pos_off atIndex:6];
                     [enc setBuffer:b_sa_o offset:0 atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(Q4_SA_NH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    enc_rht(b_sa_o, Q4_SA_NH * 256);
+                    enc_rht(b_sa_o, 0, Q4_SA_NH * 256);
                     enc_vq4_h(lw.sa_wo, b_y);
                 }
                 [enc setComputePipelineState:pso_hc_add];
@@ -1174,52 +1140,47 @@ int main(int argc, char** argv) {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 enc_fp16(1, Q4_H, lw.moe_sh_gate, b_x, b_sh_gl);
 
-                enc_rht(b_x, Q4_H);
+                enc_rht(b_x, 0, Q4_H);
                 enc_vq4_h(lw.moe_sh_g, b_sh_g);
                 enc_vq4_h(lw.moe_sh_u, b_sh_u);
 
-                auto enc_moe = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xi8, id<MTLBuffer> xsc, id<MTLBuffer> out_b) {
+                auto enc_moe = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xh4, id<MTLBuffer> out_b) {
+                    GemvParams gp{M, K, 1.0f, per_slot};
                     if (w.qtype == TYPE_VQ15) {
-                        GemvParams gp{M, K, cb8_scale, per_slot};
                         [enc setComputePipelineState:pso_moe_vq15];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                         [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
                         [enc setBuffer:vxq_buf offset:w.i0_off atIndex:2];
                         [enc setBuffer:vxq_buf offset:w.i1_off atIndex:3];
-                        [enc setBuffer:b_cb8_i2 offset:0 atIndex:4];
-                        [enc setBuffer:xi8 offset:0 atIndex:5];
-                        [enc setBuffer:xsc offset:0 atIndex:6];
-                        [enc setBuffer:out_b offset:0 atIndex:7];
-                        [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                        [enc setBuffer:vxq_buf offset:cb8_h4_off atIndex:4];
+                        [enc setBuffer:xh4 offset:0 atIndex:5];
+                        [enc setBuffer:out_b offset:0 atIndex:6];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
                     } else {
-                        GemvParams gp{M, K, cb4_scale, per_slot};
                         [enc setComputePipelineState:pso_moe_vq2];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                         [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
                         [enc setBuffer:vxq_buf offset:w.i0_off atIndex:2];
-                        [enc setBuffer:b_cb4_i1 offset:0 atIndex:3];
-                        [enc setBuffer:xi8 offset:0 atIndex:4];
-                        [enc setBuffer:xsc offset:0 atIndex:5];
-                        [enc setBuffer:out_b offset:0 atIndex:6];
-                        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                        [enc setBuffer:vxq_buf offset:cb4_h2_off atIndex:3];
+                        [enc setBuffer:xh4 offset:0 atIndex:4];
+                        [enc setBuffer:out_b offset:0 atIndex:5];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:6];
                     }
                     [enc dispatchThreadgroups:MTLSizeMake((M + 15) / 16, Q4_TOPK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 };
-                enc_moe(lw.moe_gu, 2 * Q4_MOE_I, Q4_H, 0, b_x_i8, b_x_sc, b_exp_gu);
+                enc_moe(lw.moe_gu, 2 * Q4_MOE_I, Q4_H, 0, b_x_h4, b_exp_gu);
                 [enc setComputePipelineState:pso_moe_swi];
                 [enc setBuffer:b_exp_gu offset:0 atIndex:0];
                 [enc setBuffer:vxq_buf offset:signs_off atIndex:1];
-                [enc setBuffer:b_exp_mid_i8 offset:0 atIndex:2];
-                [enc setBuffer:b_exp_mid_sc offset:0 atIndex:3];
+                [enc setBuffer:b_exp_mid_h4 offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(2, Q4_TOPK, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                enc_moe(lw.moe_dn, Q4_H, Q4_MOE_I, 1, b_exp_mid_i8, b_exp_mid_sc, b_exp_out);
+                enc_moe(lw.moe_dn, Q4_H, Q4_MOE_I, 1, b_exp_mid_h4, b_exp_out);
 
                 [enc setComputePipelineState:pso_sh_swi];
                 [enc setBuffer:b_sh_g offset:0 atIndex:0];
                 [enc setBuffer:b_sh_u offset:0 atIndex:1];
                 [enc setBuffer:vxq_buf offset:signs_off atIndex:2];
-                [enc setBuffer:b_x_i8 offset:0 atIndex:3];
-                [enc setBuffer:b_x_sc offset:0 atIndex:4];
+                [enc setBuffer:b_x_h4 offset:0 atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 enc_vq4_h(lw.moe_sh_d, b_sh_o);
 
@@ -1241,18 +1202,17 @@ int main(int argc, char** argv) {
             // 3. Final HC + LM Head + Argmax
             if (need_logits) {
                 enc_hc_mix(final_hc, false);
-                enc_rht(b_x, Q4_H);
-                GemvParams gp{V, Q4_H, cb4_scale, 0};
+                enc_rht(b_x, 0, Q4_H);
+                GemvParams gp{V, Q4_H, 1.0f, 0};
                 [enc setComputePipelineState:pso_vq4_f];
                 [enc setBuffer:vxq_buf offset:d_lm_head.s0_off atIndex:0];
                 [enc setBuffer:vxq_buf offset:d_lm_head.s1_off atIndex:1];
                 [enc setBuffer:vxq_buf offset:d_lm_head.i0_off atIndex:2];
                 [enc setBuffer:vxq_buf offset:d_lm_head.i1_off atIndex:3];
-                [enc setBuffer:b_cb4_i1 offset:0 atIndex:4];
-                [enc setBuffer:b_x_i8 offset:0 atIndex:5];
-                [enc setBuffer:b_x_sc offset:0 atIndex:6];
-                [enc setBuffer:b_logits offset:0 atIndex:7];
-                [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                [enc setBuffer:vxq_buf offset:cb4_h2_off atIndex:4];
+                [enc setBuffer:b_x_h4 offset:0 atIndex:5];
+                [enc setBuffer:b_logits offset:0 atIndex:6];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((V + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:pso_argmax];
@@ -1261,19 +1221,35 @@ int main(int argc, char** argv) {
                 [enc setBytes:&V length:4 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+        };
 
+        // Pipelined Prefill: ALL prompt tokens encoded into a SINGLE command buffer (0 per-token CPU stalls!)
+        auto t_pf0 = std::chrono::steady_clock::now();
+        size_t n_prompt = prompt_ids.size();
+        id<MTLBuffer> b_tok_all = mkbuf(n_prompt * 4);
+        id<MTLBuffer> b_pos_all = mkbuf(n_prompt * 4);
+        id<MTLBuffer> b_ple_all = mkbuf(n_prompt * Q4_H * 2);
+        int* tok_all_p = (int*)b_tok_all.contents;
+        int* pos_all_p = (int*)b_pos_all.contents;
+        uint16_t* ple_all_p = (uint16_t*)b_ple_all.contents;
+        for (size_t i = 0; i < n_prompt; ++i) {
+            tok_all_p[i] = prompt_ids[i];
+            pos_all_p[i] = (int)i;
+            fill_ple_into(prompt_ids[i], ple_all_p + i * Q4_H);
+        }
+        {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (size_t i = 0; i < n_prompt; ++i) {
+                encode_token_step(enc, b_tok_all, i * 4, b_pos_all, i * 4,
+                                  b_ple_all, i * Q4_H * 2, vis_map[i], (i + 1 == n_prompt));
+            }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            return *(int*)b_token_id.contents;
-        };
-
-        // Prefill
-        auto t_pf0 = std::chrono::steady_clock::now();
-        int pos = 0, next_tok = 0;
-        for (size_t i = 0; i < prompt_ids.size(); ++i) {
-            next_tok = run_token_step(prompt_ids[i], pos++, vis_map[i], (i + 1 == prompt_ids.size()));
         }
+        int pos = (int)n_prompt;
+        int next_tok = *(int*)b_token_id.contents;
         double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
 
         // Decode
@@ -1286,7 +1262,16 @@ int main(int argc, char** argv) {
             fflush(stdout);
             generated++;
             if (step + 1 < max_tokens && pos < max_ctx) {
-                next_tok = run_token_step(next_tok, pos++, -1, true);
+                fill_ple_into(next_tok, (uint16_t*)b_ple_emb.contents);
+                *(int*)b_token_id.contents = next_tok;
+                *(int*)b_pos.contents = pos++;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                encode_token_step(enc, b_token_id, 0, b_pos, 0, b_ple_emb, 0, -1, true);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                next_tok = *(int*)b_token_id.contents;
             }
         }
         double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
