@@ -1775,39 +1775,125 @@ int main(int argc, char** argv) {
             }
         };
 
-        auto run_batched_prefill = [&](const std::vector<int>& ids, const std::vector<int>& vmap, id<MTLBuffer> vis_buf) -> size_t {
+        // 2-slot exact-boundary Prefix KV + DeltaNet State Cache (~63 MiB/slot: sys_snap + turn_snap)
+        struct PrefixSnap {
+            std::vector<int> tokens;
+            int64_t hist[3] = {0, 0, 0};
+            std::vector<std::vector<uint8_t>> la_state;
+            std::vector<std::vector<uint8_t>> la_conv;
+            std::vector<uint8_t> ple_conv;
+            bool allocated = false;
+
+            void alloc(const std::vector<Qwen4LayerSlices>& layers_ref) {
+                if (allocated) return;
+                la_state.resize(layers_ref.size());
+                la_conv.resize(layers_ref.size());
+                for (size_t l = 0; l < layers_ref.size(); ++l) {
+                    if (!layers_ref[l].is_full_attn) {
+                        la_state[l].resize((size_t)Q4_LA_VH * 128 * 128 * sizeof(float));
+                        la_conv[l].resize((size_t)3 * Q4_LA_QKV * sizeof(float));
+                    }
+                }
+                ple_conv.resize((size_t)9 * Q4_HCH * sizeof(float));
+                allocated = true;
+            }
+        };
+        PrefixSnap sys_snap, turn_snap;
+        std::vector<int> kv_tokens;
+
+        auto reset_states = [&]() {
+            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                if (!layers[l].is_full_attn) {
+                    memset(la_state[l].contents, 0, (size_t)Q4_LA_VH * 128 * 128 * sizeof(float));
+                    memset(la_conv_st[l].contents, 0, (size_t)3 * Q4_LA_QKV * sizeof(float));
+                }
+            }
+            memset(b_ple_conv_st.contents, 0, (size_t)9 * Q4_HCH * sizeof(float));
+            hist[0] = eos; hist[1] = eos; hist[2] = eos;
+        };
+
+        auto save_snap = [&](PrefixSnap& snap, const std::vector<int>& toks, int len, const int64_t snap_hist[3]) {
+            if (!snap.allocated) snap.alloc(layers);
+            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                if (!layers[l].is_full_attn) {
+                    memcpy(snap.la_state[l].data(), la_state[l].contents, (size_t)Q4_LA_VH * 128 * 128 * sizeof(float));
+                    memcpy(snap.la_conv[l].data(), la_conv_st[l].contents, (size_t)3 * Q4_LA_QKV * sizeof(float));
+                }
+            }
+            memcpy(snap.ple_conv.data(), b_ple_conv_st.contents, (size_t)9 * Q4_HCH * sizeof(float));
+            snap.tokens.assign(toks.begin(), toks.begin() + len);
+            snap.hist[0] = snap_hist[0]; snap.hist[1] = snap_hist[1]; snap.hist[2] = snap_hist[2];
+        };
+
+        auto restore_snap = [&](const PrefixSnap& snap) {
+            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                if (!layers[l].is_full_attn) {
+                    memcpy(la_state[l].contents, snap.la_state[l].data(), (size_t)Q4_LA_VH * 128 * 128 * sizeof(float));
+                    memcpy(la_conv_st[l].contents, snap.la_conv[l].data(), (size_t)3 * Q4_LA_QKV * sizeof(float));
+                }
+            }
+            memcpy(b_ple_conv_st.contents, snap.ple_conv.data(), (size_t)9 * Q4_HCH * sizeof(float));
+            hist[0] = snap.hist[0]; hist[1] = snap.hist[1]; hist[2] = snap.hist[2];
+        };
+
+        auto snap_matches = [&](const PrefixSnap& snap, const std::vector<int>& r_ids, int n_pf) -> bool {
+            size_t sl = snap.tokens.size();
+            if (sl == 0 || (int)sl >= n_pf || kv_tokens.size() < sl) return false;
+            return std::equal(snap.tokens.begin(), snap.tokens.end(), r_ids.begin()) &&
+                   std::equal(snap.tokens.begin(), snap.tokens.end(), kv_tokens.begin());
+        };
+
+        auto run_batched_prefill = [&](const std::vector<int>& ids, const std::vector<int>& vmap,
+                                       id<MTLBuffer> vis_buf, int start_pos = 0, int sys_boundary = -1) -> size_t {
             size_t n_p = std::min(ids.size(), (size_t)max_ctx);
-            if (n_p == 0) return 0;
-            id<MTLBuffer> b_tok_a = mkbuf(n_p * 4);
-            id<MTLBuffer> b_vmap_a = mkbuf(n_p * 4);
-            id<MTLBuffer> b_pos_a = mkbuf(n_p * 4);
-            id<MTLBuffer> b_ple_a = mkbuf(n_p * Q4_H * 2);
+            if (n_p == 0 || start_pos >= (int)n_p) return n_p;
+            size_t rem = n_p - (size_t)start_pos;
+            id<MTLBuffer> b_tok_a = mkbuf(rem * 4);
+            id<MTLBuffer> b_vmap_a = mkbuf(rem * 4);
+            id<MTLBuffer> b_pos_a = mkbuf(rem * 4);
+            id<MTLBuffer> b_ple_a = mkbuf(rem * Q4_H * 2);
             int* tp = (int*)b_tok_a.contents;
             int* vp = (int*)b_vmap_a.contents;
             int* pp = (int*)b_pos_a.contents;
             uint16_t* ep = (uint16_t*)b_ple_a.contents;
-            for (size_t i = 0; i < n_p; ++i) {
-                tp[i] = ids[i];
-                vp[i] = vmap[i];
-                pp[i] = (int)i;
-                fill_ple_into(ids[i], ep + i * Q4_H);
+            int64_t sys_hist[3] = {eos, eos, eos};
+            for (size_t i = (size_t)start_pos; i < n_p; ++i) {
+                size_t j = i - (size_t)start_pos;
+                tp[j] = ids[i];
+                vp[j] = vmap[i];
+                pp[j] = (int)i;
+                fill_ple_into(ids[i], ep + j * Q4_H);
+                if (sys_boundary > 0 && (int)i + 1 == sys_boundary) {
+                    sys_hist[0] = hist[0]; sys_hist[1] = hist[1]; sys_hist[2] = hist[2];
+                }
             }
             id<MTLCommandBuffer> last_cb = nil;
             int pending = 0;
-            for (size_t c0 = 0; c0 < n_p; c0 += (size_t)Q4_PF_MAX_B) {
-                int chunk_b = (int)std::min((size_t)Q4_PF_MAX_B, n_p - c0);
-                bool is_last = (c0 + (size_t)chunk_b == n_p);
+            int pos = start_pos;
+            while (pos < (int)n_p) {
+                int limit = (int)n_p - pos;
+                if (sys_boundary > pos && sys_boundary < (int)n_p) {
+                    limit = std::min(limit, sys_boundary - pos);
+                }
+                int chunk_b = std::min(Q4_PF_MAX_B, limit);
+                bool is_sys_end = (sys_boundary > 0 && pos + chunk_b == sys_boundary);
+                bool is_last = (pos + chunk_b == (int)n_p);
+                size_t off = (size_t)(pos - start_pos);
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                encode_prefill_chunk(enc, b_tok_a, c0 * 4, b_vmap_a, c0 * 4,
-                                     b_pos_a, c0 * 4, b_ple_a, c0 * Q4_H * 2,
+                encode_prefill_chunk(enc, b_tok_a, off * 4, b_vmap_a, off * 4,
+                                     b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
                                      vis_buf, chunk_b, is_last);
                 [enc endEncoding];
                 [cb commit];
                 last_cb = cb;
-                if (++pending >= 8 || is_last) {
+                if (is_sys_end || is_last || ++pending >= 8) {
                     [last_cb waitUntilCompleted];
                     pending = 0;
+                }
+                pos += chunk_b;
+                if (is_sys_end) {
+                    save_snap(sys_snap, ids, sys_boundary, sys_hist);
                 }
             }
             return n_p;
@@ -1815,16 +1901,6 @@ int main(int argc, char** argv) {
 
         // Persistent daemon mode for server.py (same stdin/stdout protocol as CUDA vortexq_qwen4)
         auto run_request = [&](const std::string& req_prompt, const std::string& req_img, int req_max_tok, bool stream_hex) {
-            // Reset recurrent states & PLE history
-            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
-                if (!layers[l].is_full_attn) {
-                    memset(la_state[l].contents, 0, (size_t)num_slots * Q4_LA_VH * 128 * 128 * 4);
-                    memset(la_conv_st[l].contents, 0, (size_t)num_slots * 3 * Q4_LA_QKV * 4);
-                }
-            }
-            memset(b_ple_conv_st.contents, 0, (size_t)num_slots * 9 * Q4_HCH * 4);
-            hist[0] = eos; hist[1] = eos; hist[2] = eos;
-
             double vis_ms = 0.0;
             int r_nvis = 0;
             if (!req_img.empty() && req_img != "-" && vision.loaded) {
@@ -1866,10 +1942,40 @@ int main(int argc, char** argv) {
             }
 
             auto t_pf0 = std::chrono::steady_clock::now();
-            size_t n_p = run_batched_prefill(r_ids, r_vmap, b_vis_embeds);
+            int n_pf = std::min((int)r_ids.size(), max_ctx);
+            int start_pos = 0;
+            // Exact-boundary Prefix KV + DeltaNet State Cache lookup (text-only requests)
+            if (r_nvis == 0 && snap_matches(turn_snap, r_ids, n_pf)) {
+                restore_snap(turn_snap);
+                start_pos = (int)turn_snap.tokens.size();
+            } else if (r_nvis == 0 && snap_matches(sys_snap, r_ids, n_pf)) {
+                restore_snap(sys_snap);
+                start_pos = (int)sys_snap.tokens.size();
+            } else {
+                reset_states();
+                kv_tokens.clear();
+            }
+
+            // Find end of first <|im_end|> (system + tools block) as system snapshot boundary
+            int sys_boundary = -1;
+            if (r_nvis == 0 && im_end >= 0) {
+                for (int k = 0; k + 1 < n_pf; ++k) {
+                    if (r_ids[k] == im_end) {
+                        sys_boundary = k + 1;
+                        break;
+                    }
+                }
+                if (sys_boundary < 32 || sys_boundary >= n_pf - 1) sys_boundary = -1;
+            }
+
+            size_t n_p = run_batched_prefill(r_ids, r_vmap, b_vis_embeds, start_pos, sys_boundary);
             int r_pos = (int)n_p;
             int r_next = *(int*)b_token_id.contents;
             double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+
+            // Track exact token sequence currently stored in Full-Attention KV cache
+            if (r_nvis == 0) kv_tokens.assign(r_ids.begin(), r_ids.begin() + n_p);
+            else kv_tokens.clear();
 
             auto t_dec0 = std::chrono::steady_clock::now();
             int gen = 0;
@@ -1896,8 +2002,13 @@ int main(int argc, char** argv) {
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
+                    if (r_nvis == 0) kv_tokens.push_back(r_next);
                     r_next = *(int*)b_token_id.contents;
                 }
+            }
+            // Snapshot full multi-turn state for instant follow-up turns
+            if (r_nvis == 0 && (int)kv_tokens.size() == r_pos && r_pos >= 32) {
+                save_snap(turn_snap, kv_tokens, r_pos, hist);
             }
             double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
             if (stream_hex) {
