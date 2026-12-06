@@ -709,24 +709,29 @@ __global__ void qwen4_rope_kv_store_i4_kernel(
     }
 }
 
-// Full Attention with INT4 KV cache + sigmoid output gate: grid=(16), block=(256)
-__global__ void qwen4_full_attn_i4_kernel(
-    const half* __restrict__ q, const half* __restrict__ gate,
+static constexpr int FLASH_SPLITS = 32;
+
+// FlashDecoding Pass 1: 32 splits x 16 heads = 512 CTAs saturating all SMs from 4K to 128K!
+// grid=(16, 32), block=(256)
+__global__ void qwen4_flash_decode_split_kernel(
+    const half* __restrict__ q,
     const uint8_t* __restrict__ k_q_cache, const half* __restrict__ k_s_cache,
     const uint8_t* __restrict__ v_q_cache, const half* __restrict__ v_s_cache,
-    const int* __restrict__ d_pos, half* __restrict__ out) {
+    const int* __restrict__ d_pos,
+    float* __restrict__ part_acc,   // [16, 32, 256]
+    float* __restrict__ part_m,     // [16, 32]
+    float* __restrict__ part_l) {   // [16, 32]
     int seq_len = (*d_pos) + 1;
-    int h = blockIdx.x, d = threadIdx.x;
+    int h = blockIdx.x, s = blockIdx.y, d = threadIdx.x;
     int kvh = h / (Q4_SA_NH / Q4_SA_NKV);
     int warp = d >> 5, lane = d & 31;
     int byte_i = d >> 1, shift = (d & 1) << 2;
     __shared__ float warp_red[8];
 
     float qd = __half2float(q[h * 256 + d]);
-    float inv_sqrt_d = 0.0625f;  // 1 / sqrt(256)
     float m_max = -1e30f, l_sum = 0.0f, acc = 0.0f;
 
-    for (int t = 0; t < seq_len; ++t) {
+    for (int t = s; t < seq_len; t += FLASH_SPLITS) {
         size_t vec_idx = (size_t)t * Q4_SA_NKV + kvh;
         uint8_t kb = __ldg(k_q_cache + vec_idx * 128 + byte_i);
         float ks = __half2float(__ldg(k_s_cache + vec_idx));
@@ -735,7 +740,7 @@ __global__ void qwen4_full_attn_i4_kernel(
         for (int m = 16; m > 0; m >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, m);
         if (lane == 0) warp_red[warp] = prod;
         __syncthreads();
-        float sc = (warp_red[0]+warp_red[1]+warp_red[2]+warp_red[3]+warp_red[4]+warp_red[5]+warp_red[6]+warp_red[7]) * inv_sqrt_d;
+        float sc = (warp_red[0]+warp_red[1]+warp_red[2]+warp_red[3]+warp_red[4]+warp_red[5]+warp_red[6]+warp_red[7]) * 0.0625f;
         __syncthreads();
 
         float nm = fmaxf(m_max, sc);
@@ -744,13 +749,48 @@ __global__ void qwen4_full_attn_i4_kernel(
         uint8_t vb = __ldg(v_q_cache + vec_idx * 128 + byte_i);
         float vs = __half2float(__ldg(v_s_cache + vec_idx));
         float vval = ((float)((vb >> shift) & 0xF) - 7.5f) * vs;
-        acc = acc * alpha + p * vval;
-        l_sum = l_sum * alpha + p;
+        acc = fmaf(acc, alpha, p * vval);
+        l_sum = fmaf(l_sum, alpha, p);
         m_max = nm;
+    }
+    int hs = h * FLASH_SPLITS + s;
+    part_acc[(size_t)hs * 256 + d] = acc;
+    if (d == 0) {
+        part_m[hs] = m_max;
+        part_l[hs] = l_sum;
+    }
+}
+
+// FlashDecoding Pass 2: combine 32 splits with online log-sum-exp + sigmoid output gate
+// grid=(16), block=(256)
+__global__ void qwen4_flash_decode_reduce_kernel(
+    const half* __restrict__ gate,
+    const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    half* __restrict__ out) {
+    int h = blockIdx.x, d = threadIdx.x;
+    __shared__ float sm_m[FLASH_SPLITS], sm_l[FLASH_SPLITS];
+    if (d < FLASH_SPLITS) {
+        sm_m[d] = part_m[h * FLASH_SPLITS + d];
+        sm_l[d] = part_l[h * FLASH_SPLITS + d];
+    }
+    __syncthreads();
+
+    float g_max = -1e30f;
+    #pragma unroll
+    for (int s = 0; s < FLASH_SPLITS; ++s) g_max = fmaxf(g_max, sm_m[s]);
+
+    float acc = 0.0f, l_tot = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < FLASH_SPLITS; ++s) {
+        if (sm_l[s] > 0.0f) {
+            float w = __expf(sm_m[s] - g_max);
+            l_tot = fmaf(sm_l[s], w, l_tot);
+            acc = fmaf(part_acc[(size_t)(h * FLASH_SPLITS + s) * 256 + d], w, acc);
+        }
     }
     float gv = __half2float(gate[h * 256 + d]);
     float sig_g = 1.0f / (1.0f + __expf(-gv));
-    out[h * 256 + d] = __float2half((acc / fmaxf(l_sum, 1e-6f)) * sig_g);
+    out[h * 256 + d] = __float2half((acc / fmaxf(l_tot, 1e-6f)) * sig_g);
 }
 
 // ============================================================================
@@ -1349,6 +1389,12 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_token_id, 4));
     CUDA_CHECK(cudaMalloc(&d_pos, 4));
 
+    // FlashDecoding 32-split scratch buffers (516 KB total!)
+    float *d_fd_acc = nullptr, *d_fd_m = nullptr, *d_fd_l = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_fd_acc, (size_t)Q4_SA_NH * FLASH_SPLITS * 256 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_fd_m, (size_t)Q4_SA_NH * FLASH_SPLITS * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_fd_l, (size_t)Q4_SA_NH * FLASH_SPLITS * sizeof(float)));
+
     // Batched prefill scratch buffers (PF_MAX_B = 16, ~6 MB total VRAM!)
     half *pf_hc, *pf_hn, *pf_hc_down, *pf_hc_up, *pf_x, *pf_y;
     half *pf_qkv_raw, *pf_qkv, *pf_z, *pf_la_o, *pf_sa_qg, *pf_sa_k, *pf_sa_v, *pf_sa_o;
@@ -1538,8 +1584,10 @@ int main(int argc, char** argv) {
                 qwen4_head_rmsnorm_kernel<<<Q4_SA_NKV, 256, 0, stream>>>(d_sa_k, lw.sa_k_norm, 256, hdr.rms_norm_eps);
                 qwen4_rope_kv_store_i4_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
                     d_sa_q, d_sa_k, d_sa_v, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], d_pos, hdr.rope_theta);
-                qwen4_full_attn_i4_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
-                    d_sa_q, d_sa_g, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], d_pos, d_sa_o);
+                qwen4_flash_decode_split_kernel<<<dim3(Q4_SA_NH, FLASH_SPLITS), 256, 0, stream>>>(
+                    d_sa_q, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], d_pos, d_fd_acc, d_fd_m, d_fd_l);
+                qwen4_flash_decode_reduce_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
+                    d_sa_g, d_fd_acc, d_fd_m, d_fd_l, d_sa_o);
                 rht256_i8_kernel<<<(Q4_SA_NH * 256) / 256, 32, 0, stream>>>(d_sa_o, d_signs, d_x_i8, d_x_sc);
                 launch_vq4(lw.sa_wo, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_y, stream);
             }
@@ -1732,8 +1780,10 @@ int main(int argc, char** argv) {
                     qwen4_head_rmsnorm_kernel<<<Q4_SA_NKV, 256, 0, stream>>>(kb, lw.sa_k_norm, 256, hdr.rms_norm_eps);
                     qwen4_rope_kv_store_i4_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
                         d_sa_q, kb, vb, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], pf_pos_arr + b, hdr.rope_theta);
-                    qwen4_full_attn_i4_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
-                        d_sa_q, d_sa_g, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], pf_pos_arr + b, pf_sa_o + (size_t)b * Q4_SA_NH * 256);
+                    qwen4_flash_decode_split_kernel<<<dim3(Q4_SA_NH, FLASH_SPLITS), 256, 0, stream>>>(
+                        d_sa_q, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], pf_pos_arr + b, d_fd_acc, d_fd_m, d_fd_l);
+                    qwen4_flash_decode_reduce_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
+                        d_sa_g, d_fd_acc, d_fd_m, d_fd_l, pf_sa_o + (size_t)b * Q4_SA_NH * 256);
                 }
                 rht256_i8_batch_kernel<<<dim3((Q4_SA_NH * 256) / 256, B), 32, 0, stream>>>(pf_sa_o, Q4_SA_NH * 256, d_signs, pf_x_i8, pf_x_sc);
                 launch_vq4_batch(B, lw.sa_wo, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_y, stream);

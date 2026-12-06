@@ -174,7 +174,7 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="hdr-right">
-      <span class="chip ok">Vision + 2×64K</span>
+      <span class="chip ok" id="ctx-chip">Vision + 128K</span>
       <button class="icon-btn" onclick="clearChat()">Clear</button>
     </div>
   </header>
@@ -222,6 +222,8 @@ const promptEl = document.getElementById('prompt');
 
 fetch('/health').then(r => r.json()).then(d => {
   document.getElementById('vram-sub').textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
+  const k = Math.round(d.ctx / 1024);
+  document.getElementById('ctx-chip').textContent = `${d.vision ? 'Vision + ' : ''}${d.slots}×${k}K`;
 }).catch(() => {
   document.getElementById('vram-sub').textContent = 'Offline';
 });
@@ -390,25 +392,35 @@ class VortexQDaemon:
             self.proc.stdin.write(hdr)
             self.proc.stdin.write(pbytes)
             self.proc.stdin.flush()
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    break
-                s = line.decode("utf-8", errors="replace").strip()
-                if s.startswith("T "):
-                    tok = bytes.fromhex(s[2:]).decode("utf-8", errors="replace")
-                    yield {"token": tok}
-                elif s.startswith("DONE "):
-                    parts = s.split()
-                    yield {
-                        "done": True,
-                        "prompt_tokens": int(parts[1]),
-                        "pf_ms": float(parts[2]),
-                        "gen_tokens": int(parts[3]),
-                        "dec_ms": float(parts[4]),
-                        "vis_ms": float(parts[5]),
-                    }
-                    break
+            finished = False
+            try:
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        finished = True
+                        break
+                    s = line.decode("utf-8", errors="replace").strip()
+                    if s.startswith("T "):
+                        tok = bytes.fromhex(s[2:]).decode("utf-8", errors="replace")
+                        yield {"token": tok}
+                    elif s.startswith("DONE "):
+                        parts = s.split()
+                        finished = True
+                        yield {
+                            "done": True,
+                            "prompt_tokens": int(parts[1]),
+                            "pf_ms": float(parts[2]),
+                            "gen_tokens": int(parts[3]),
+                            "dec_ms": float(parts[4]),
+                            "vis_ms": float(parts[5]),
+                        }
+                        break
+            finally:
+                # If client disconnected mid-stream, drain daemon stdout to DONE so next request stays in sync
+                while not finished:
+                    line = self.proc.stdout.readline()
+                    if not line or line.startswith(b"DONE "):
+                        break
 
 
 def main():
