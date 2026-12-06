@@ -9,9 +9,12 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HTML_UI = r"""<!DOCTYPE html>
@@ -423,19 +426,140 @@ class VortexQDaemon:
                         break
 
 
+TOOL_SYSTEM_PROMPT = (
+    "\n\n# Tools\n\n"
+    "You may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n{tools_json}\n</tools>\n\n"
+    "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+    "<tool_call>\n"
+    '{{"name": <function-name>, "arguments": <args-json-object>}}\n'
+    "</tool_call>"
+)
+
+
+def _extract_text_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+        return "\n".join(parts)
+    return ""
+
+
+def format_openai_prompt(messages: list[dict], tools: list[dict] | None = None, enable_thinking: bool = True) -> str:
+    sys_parts = []
+    rest = []
+    for m in messages:
+        if m.get("role") == "system":
+            sys_parts.append(_extract_text_content(m.get("content", "")))
+        else:
+            rest.append(m)
+    sys_text = "\n\n".join(p for p in sys_parts if p) or "You are a helpful, concise assistant."
+    if tools:
+        tools_json = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+        sys_text += TOOL_SYSTEM_PROMPT.format(tools_json=tools_json)
+
+    chunks = [f"<|im_start|>system\n{sys_text}<|im_end|>\n"]
+    i = 0
+    while i < len(rest):
+        m = rest[i]
+        role = m.get("role", "user")
+        if role == "tool":
+            tool_resps = []
+            while i < len(rest) and rest[i].get("role") == "tool":
+                c = _extract_text_content(rest[i].get("content", ""))
+                tool_resps.append(f"<tool_response>\n{c}\n</tool_response>")
+                i += 1
+            chunks.append("<|im_start|>user\n" + "\n".join(tool_resps) + "<|im_end|>\n")
+            continue
+        elif role == "assistant":
+            c = _extract_text_content(m.get("content", ""))
+            tcs = m.get("tool_calls") or []
+            tc_strs = []
+            for tc in tcs:
+                fn = tc.get("function", {})
+                fn_name = fn.get("name", "")
+                fn_args = fn.get("arguments", "{}")
+                if isinstance(fn_args, str):
+                    try:
+                        fn_args = json.loads(fn_args)
+                    except Exception:
+                        pass
+                tc_strs.append(
+                    "<tool_call>\n" + json.dumps({"name": fn_name, "arguments": fn_args}, ensure_ascii=False) + "\n</tool_call>"
+                )
+            body = c
+            if tc_strs:
+                body = (body + "\n" if body else "") + "\n".join(tc_strs)
+            chunks.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
+        else:
+            c = _extract_text_content(m.get("content", ""))
+            chunks.append(f"<|im_start|>user\n{c}<|im_end|>\n")
+        i += 1
+
+    if enable_thinking:
+        chunks.append("<|im_start|>assistant\n")
+    else:
+        chunks.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    return "".join(chunks)
+
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def parse_qwen_response(raw_text: str) -> tuple[str, str, list[dict]]:
+    reasoning = ""
+    rest = raw_text
+    m = _THINK_RE.search(rest)
+    if m:
+        reasoning = m.group(1).strip()
+        rest = (rest[:m.start()] + rest[m.end():]).strip()
+    elif rest.startswith("<think>"):
+        # Model hit max_tokens before closing </think>
+        reasoning = rest[7:].strip()
+        rest = ""
+
+    tool_calls = []
+    for tm in _TOOL_CALL_RE.finditer(rest):
+        payload = tm.group(1).strip()
+        try:
+            obj = json.loads(payload)
+            name = obj.get("name", "")
+            args_val = obj.get("arguments", {})
+            args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
+            if name:
+                tool_calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                })
+        except Exception:
+            pass
+    if tool_calls:
+        rest = _TOOL_CALL_RE.sub("", rest).strip()
+    return reasoning, rest, tool_calls
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--ngram", required=True)
     ap.add_argument("--vision", default="")
+    ap.add_argument("--alias", default="")
     ap.add_argument("--slots", type=int, default=2)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
 
-    cmd = [args.bin, args.model, args.ngram, "--slots", str(args.slots), "-c", str(args.ctx), "--daemon"]
+    model_id = args.alias or os.path.basename(args.model)
+    cmd = [args.bin, args.model, args.ngram, "--slots", str(args.slots), "-c", str(args.ctx), "--daemon", "--raw"]
     if args.vision:
         cmd += ["--vision", args.vision]
 
@@ -457,12 +581,22 @@ def main():
             if self.path == "/health":
                 self._json(200, {
                     "status": "ok",
-                    "model": os.path.basename(args.model),
+                    "model": model_id,
                     "vram_used_gib": daemon.vram_used,
                     "vram_total_gib": daemon.vram_total,
                     "slots": args.slots,
                     "ctx": args.ctx,
                     "vision": bool(args.vision),
+                })
+            elif self.path == "/v1/models":
+                self._json(200, {
+                    "object": "list",
+                    "data": [{
+                        "id": model_id,
+                        "object": "model",
+                        "created": int(time.time()),
+                        "owned_by": "vortexq",
+                    }],
                 })
             elif self.path == "/" or self.path == "/index.html":
                 b = HTML_UI.encode("utf-8")
@@ -478,7 +612,7 @@ def main():
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
             if self.path == "/api/chat":
-                prompt = body.get("prompt", "")
+                raw_user = body.get("prompt", "")
                 max_tok = int(body.get("max_tokens", 1024))
                 img_b64 = body.get("image_b64")
                 tmp_img = None
@@ -488,6 +622,12 @@ def main():
                     os.write(fd, base64.b64decode(img_b64))
                     os.close(fd)
                     img_path = tmp_img
+                vis_marker = "<|image_pad|>" if img_b64 else ""
+                prompt = (
+                    "<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n"
+                    f"<|im_start|>user\n{vis_marker}{raw_user}<|im_end|>\n"
+                    "<|im_start|>assistant\n"
+                )
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -501,18 +641,67 @@ def main():
                         os.unlink(tmp_img)
             elif self.path == "/v1/chat/completions":
                 msgs = body.get("messages", [])
-                prompt = "\n".join(m.get("content", "") for m in msgs if isinstance(m.get("content"), str))
-                max_tok = int(body.get("max_tokens", 1024))
+                tools = body.get("tools") or None
+                ct_kwargs = body.get("chat_template_kwargs") or {}
+                enable_thinking = ct_kwargs.get("enable_thinking", True)
+                prompt = format_openai_prompt(msgs, tools=tools, enable_thinking=enable_thinking)
+                max_tok = int(body.get("max_tokens", body.get("max_completion_tokens", 2048)))
                 stream = bool(body.get("stream", False))
+                req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
+                    parts = []
                     for ev in daemon.stream_generate(prompt, max_tok):
                         if "token" in ev:
-                            chunk = {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": ev["token"]}}]}
-                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                            self.wfile.flush()
+                            parts.append(ev["token"])
+                            if not tools:
+                                chunk = {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"content": ev["token"]}, "finish_reason": None}],
+                                }
+                                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+                    if tools:
+                        reasoning, content, tool_calls = parse_qwen_response("".join(parts))
+                        delta: dict = {"role": "assistant"}
+                        if reasoning:
+                            delta["reasoning_content"] = reasoning
+                        if content:
+                            delta["content"] = content
+                        if tool_calls:
+                            delta["tool_calls"] = [
+                                {"index": idx, **tc} for idx, tc in enumerate(tool_calls)
+                            ]
+                        chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": "tool_calls" if tool_calls else "stop",
+                            }],
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    else:
+                        end_chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 else:
@@ -523,13 +712,29 @@ def main():
                             parts.append(ev["token"])
                         elif ev.get("done"):
                             meta = ev
+                    raw_out = "".join(parts)
+                    reasoning, content, tool_calls = parse_qwen_response(raw_out)
+                    msg: dict = {"role": "assistant", "content": content if content or not tool_calls else None}
+                    if reasoning:
+                        msg["reasoning_content"] = reasoning
+                    if tool_calls:
+                        msg["tool_calls"] = tool_calls
+                    pt = meta.get("prompt_tokens", 0)
+                    ct = meta.get("gen_tokens", 0)
                     self._json(200, {
+                        "id": req_id,
                         "object": "chat.completion",
-                        "model": os.path.basename(args.model),
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "finish_reason": "stop"}],
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": "tool_calls" if tool_calls else "stop",
+                        }],
                         "usage": {
-                            "prompt_tokens": meta.get("prompt_tokens", 0),
-                            "completion_tokens": meta.get("gen_tokens", 0),
+                            "prompt_tokens": pt,
+                            "completion_tokens": ct,
+                            "total_tokens": pt + ct,
                         },
                         "vortexq_metrics": meta,
                     })

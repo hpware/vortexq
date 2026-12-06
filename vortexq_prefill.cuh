@@ -1,9 +1,10 @@
 #pragma once
-// Batched Prefill Kernels (B <= 16 tokens/chunk) for VortexQ Qwen4-35B-A3B
+// Batched Prefill Kernels (B <= 32 tokens/chunk) for VortexQ Qwen4-35B-A3B
 // Reads every VQ4 backbone/attention/HC/shared-expert weight ONCE per B tokens,
+// keeps DeltaNet state in registers across the entire chunk (64x less HBM traffic),
 // and groups active MoE experts across the batch so shared experts are read ONCE!
 
-static constexpr int PF_MAX_B = 16;
+static constexpr int PF_MAX_B = 32;
 
 // Batched RHT-256 + int8 quantization: grid=(K/256, B), block=32
 __global__ void rht256_i8_batch_kernel(
@@ -325,6 +326,171 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
             float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
             int d = dp4a(c0, xv.x, dp4a(c1, xv.y, dp4a(c2, xv.z, dp4a(c3, xv.w, 0))));
             acc[j] = fmaf(s * xsc, (float)d, acc[j]);
+        }
+    }
+    for (int j = 0; j < cnt; ++j) {
+        float a = acc[j];
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+        if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * cb4_scale);
+    }
+}
+
+// Batched Conv1D(k=4) + SiLU for Linear Attention across B tokens (1 launch instead of B!)
+// grid=(Q4_LA_QKV / 256), block=256
+__global__ void la_conv1d_silu_batch_kernel(
+    int B, const half* __restrict__ qkv_in_all, const float* __restrict__ conv_w,
+    float* __restrict__ conv_state, half* __restrict__ qkv_out_all) {
+    int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= Q4_LA_QKV) return;
+    const float* w = conv_w + c * 4;
+    float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float s0 = conv_state[0 * Q4_LA_QKV + c];
+    float s1 = conv_state[1 * Q4_LA_QKV + c];
+    float s2 = conv_state[2 * Q4_LA_QKV + c];
+    for (int b = 0; b < B; ++b) {
+        float x = __half2float(qkv_in_all[(size_t)b * Q4_LA_QKV + c]);
+        float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        s0 = s1; s1 = s2; s2 = x;
+        qkv_out_all[(size_t)b * Q4_LA_QKV + c] = __float2half(y / (1.0f + __expf(-y)));
+    }
+    conv_state[0 * Q4_LA_QKV + c] = s0;
+    conv_state[1 * Q4_LA_QKV + c] = s1;
+    conv_state[2 * Q4_LA_QKV + c] = s2;
+}
+
+// Batched Register-Resident Gated DeltaNet across B tokens:
+// Loads S[128, 128] ONCE into registers, steps all B tokens in-register, stores S ONCE!
+// grid=(Q4_LA_VH=32), block=128
+__global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
+    int B,
+    const half* __restrict__ qkv_all, const half* __restrict__ z_all,
+    const float* __restrict__ a_all, const float* __restrict__ b_all,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ norm_w, float eps,
+    float* __restrict__ state, half* __restrict__ out_all) {
+    int vh = blockIdx.x;
+    int kh = vh >> 1;
+    int dv = threadIdx.x;
+    int warp = dv >> 5, lane = dv & 31;
+    __shared__ float sq[128], sk[128], red[4];
+
+    float* S = state + (size_t)vh * 128 * 128;
+    float s_reg[128];
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) s_reg[dk] = S[dk * 128 + dv];
+
+    float A_exp = __expf(A_log[vh]);
+    float dt_b = dt_bias[vh];
+    float nw = norm_w[dv];
+
+    for (int b = 0; b < B; ++b) {
+        const half* qkv = qkv_all + (size_t)b * Q4_LA_QKV;
+        const half* z = z_all + (size_t)b * Q4_LA_V;
+        float qv = __half2float(qkv[kh * 128 + dv]);
+        float kv = __half2float(qkv[Q4_LA_K + kh * 128 + dv]);
+        float vv = __half2float(qkv[2 * Q4_LA_K + vh * 128 + dv]);
+
+        float q2 = qv * qv, k2 = kv * kv;
+        for (int m = 16; m > 0; m >>= 1) {
+            q2 += __shfl_xor_sync(0xffffffffu, q2, m);
+            k2 += __shfl_xor_sync(0xffffffffu, k2, m);
+        }
+        if (lane == 0) red[warp] = q2;
+        __syncthreads();
+        float q_inv = rsqrtf(red[0] + red[1] + red[2] + red[3] + 1e-6f) * 0.0883883476f;
+        __syncthreads();
+        if (lane == 0) red[warp] = k2;
+        __syncthreads();
+        float k_inv = rsqrtf(red[0] + red[1] + red[2] + red[3] + 1e-6f);
+        sq[dv] = qv * q_inv;
+        sk[dv] = kv * k_inv;
+        __syncthreads();
+
+        float beta = 1.0f / (1.0f + __expf(-b_all[(size_t)b * Q4_LA_VH + vh]));
+        float ax = a_all[(size_t)b * Q4_LA_VH + vh] + dt_b;
+        float sp = (ax > 20.0f) ? ax : log1pf(__expf(ax));
+        float decay = __expf(-A_exp * sp);
+
+        float kv_mem = 0.0f;
+        #pragma unroll 4
+        for (int dk = 0; dk < 128; ++dk) {
+            float sv = s_reg[dk] * decay;
+            s_reg[dk] = sv;
+            kv_mem = fmaf(sv, sk[dk], kv_mem);
+        }
+        float delta = (vv - kv_mem) * beta;
+        float o_val = 0.0f;
+        #pragma unroll 4
+        for (int dk = 0; dk < 128; ++dk) {
+            float sv = fmaf(sk[dk], delta, s_reg[dk]);
+            s_reg[dk] = sv;
+            o_val = fmaf(sv, sq[dk], o_val);
+        }
+
+        float o2 = o_val * o_val;
+        for (int m = 16; m > 0; m >>= 1) o2 += __shfl_xor_sync(0xffffffffu, o2, m);
+        if (lane == 0) red[warp] = o2;
+        __syncthreads();
+        float rms_inv = rsqrtf((red[0] + red[1] + red[2] + red[3]) / 128.0f + eps);
+        float zv = __half2float(z[vh * 128 + dv]);
+        float g = 1.0f / (1.0f + __expf(-zv));
+        out_all[(size_t)b * Q4_LA_V + vh * 128 + dv] = __float2half(o_val * rms_inv * nw * g);
+        __syncthreads();
+    }
+
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) S[dk * 128 + dv] = s_reg[dk];
+}
+
+// Grouped MoE VQ4 dp4a GEMM (RCO high-precision down_proj / sensitive layers)
+__global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
+    int M, int K, bool per_bs_x,
+    const int* __restrict__ d_n_unique,
+    const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
+    const int* __restrict__ g_bs,
+    const half* __restrict__ s0_all, const half* __restrict__ s1_all,
+    const uint32_t* __restrict__ i0_all, const uint32_t* __restrict__ i1_all,
+    const int* __restrict__ cb4_i1, float cb4_scale,
+    const int4* __restrict__ x_i8_all, const float* __restrict__ x_sc_all,
+    half* __restrict__ out_all) {
+    int uid = blockIdx.y;
+    if (uid >= *d_n_unique) return;
+    __shared__ int sm_cb[256];
+    int tid = threadIdx.x;
+    sm_cb[tid] = cb4_i1[tid];
+    __syncthreads();
+
+    int warp = tid >> 5, lane = tid & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+
+    int expert = u_exp[uid], off = u_off[uid], cnt = min(PF_MAX_B, u_cnt[uid]);
+    int n_u32 = K >> 4, n_groups = K >> 7, n_blks = K >> 8;
+    size_t row_off_g = ((size_t)expert * M + row) * n_groups;
+    size_t row_off_u = ((size_t)expert * M + row) * n_u32;
+    const half* rs0 = s0_all + row_off_g;
+    const half* rs1 = s1_all + row_off_g;
+    const uint32_t* ri0 = i0_all + row_off_u;
+    const uint32_t* ri1 = i1_all + row_off_u;
+
+    int bs_list[PF_MAX_B];
+    float acc[PF_MAX_B];
+    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+
+    for (int idx = lane; idx < n_u32; idx += 32) {
+        int g = idx >> 3;
+        uint32_t q0 = __ldg(ri0 + idx), q1 = __ldg(ri1 + idx);
+        float s0 = __half2float(__ldg(rs0 + g));
+        float s1 = __half2float(__ldg(rs1 + g));
+        int c00 = sm_cb[q0 & 255], c01 = sm_cb[(q0 >> 8) & 255], c02 = sm_cb[(q0 >> 16) & 255], c03 = sm_cb[q0 >> 24];
+        int c10 = sm_cb[q1 & 255], c11 = sm_cb[(q1 >> 8) & 255], c12 = sm_cb[(q1 >> 16) & 255], c13 = sm_cb[q1 >> 24];
+        for (int j = 0; j < cnt; ++j) {
+            int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+            int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
+            float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
+            int d0 = dp4a(c00, xv.x, dp4a(c01, xv.y, dp4a(c02, xv.z, dp4a(c03, xv.w, 0))));
+            int d1 = dp4a(c10, xv.x, dp4a(c11, xv.y, dp4a(c12, xv.z, dp4a(c13, xv.w, 0))));
+            acc[j] = fmaf(s0 * xsc, (float)d0, fmaf(s1 * xsc, (float)d1, acc[j]));
         }
     }
     for (int j = 0; j < cnt; ++j) {

@@ -15,7 +15,7 @@ qwen4: vortexq_qwen4
 vortexq: vortexq.cu
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
-vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh
+vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh vortexq_prefill.cuh
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 macos: vortexq_qwen4_metal vortexq_qwen4.metallib

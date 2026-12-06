@@ -190,6 +190,7 @@ static std::vector<TensorMeta> parse_tensor_dir_json(const char* data, size_t le
 struct BPETokenizer {
     std::vector<std::string> id_to_tok;
     std::unordered_map<std::string, int> tok_to_id;
+    std::vector<std::pair<std::string, int>> special_tokens;
     std::unordered_map<uint64_t, std::pair<int, int>> merge_rank;
     std::string byte_to_utf8[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte;
@@ -234,6 +235,19 @@ struct BPETokenizer {
             uint64_t key = ((uint64_t)a << 32) | (uint64_t)b;
             merge_rank[key] = {(int)r, (int)ab};
         }
+        static const char* kSpecials[] = {
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<tool_response>", "</tool_response>"
+        };
+        special_tokens.clear();
+        for (const char* s : kSpecials) {
+            auto it = tok_to_id.find(s);
+            if (it != tok_to_id.end()) special_tokens.emplace_back(s, it->second);
+        }
+        std::sort(special_tokens.begin(), special_tokens.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
     int special_id(const std::string& s) const {
@@ -270,6 +284,19 @@ struct BPETokenizer {
         std::vector<int> out;
         size_t i = 0;
         while (i < text.size()) {
+            if (text[i] == '<') {
+                bool matched = false;
+                for (const auto& sp : special_tokens) {
+                    if (i + sp.first.size() <= text.size() &&
+                        text.compare(i, sp.first.size(), sp.first) == 0) {
+                        out.push_back(sp.second);
+                        i += sp.first.size();
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
             size_t j = i;
             if (text[j] == '\n' || text[j] == '\r') {
                 while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
@@ -826,6 +853,7 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> pso_router = make_pso(dev, lib, "moe_topk8_router_kernel");
         id<MTLComputePipelineState> pso_moe_vq15 = make_pso(dev, lib, "moe_vq15_h4_kernel");
         id<MTLComputePipelineState> pso_moe_vq2 = make_pso(dev, lib, "moe_vq2_h4_kernel");
+        id<MTLComputePipelineState> pso_moe_vq4 = make_pso(dev, lib, "moe_vq4_h4_kernel");
         id<MTLComputePipelineState> pso_moe_swi = make_pso(dev, lib, "moe_swiglu_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_sh_swi = make_pso(dev, lib, "shared_swiglu_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_moe_comb = make_pso(dev, lib, "moe_combine_kernel");
@@ -859,22 +887,26 @@ int main(int argc, char** argv) {
         memset(b_ple_conv_st.contents, 0, (size_t)num_slots * 9 * Q4_HCH * 4);
 
         // Scratch buffers
+        //   Shared : written/read by the CPU (token id, positions, PLE rows, states)
+        //   Private: GPU-only scratch, so Apple Silicon can keep the working set
+        //            in VRAM instead of host-visible memory.
         int V = (int)hdr.vocab_size;
         auto mkbuf = [&](size_t bytes) { return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared]; };
-        id<MTLBuffer> b_hc = mkbuf(Q4_HCH * 2), b_hn = mkbuf(Q4_HCH * 2), b_hc_down = mkbuf(Q4_HC_LR * 2);
-        id<MTLBuffer> b_hc_up = mkbuf(Q4_HCH * 2), b_x = mkbuf(Q4_H * 2), b_y = mkbuf(Q4_H * 2);
-        id<MTLBuffer> b_qkv_raw = mkbuf(Q4_LA_QKV * 2), b_qkv = mkbuf(Q4_LA_QKV * 2), b_z = mkbuf(Q4_LA_V * 2), b_la_o = mkbuf(Q4_LA_V * 2);
-        id<MTLBuffer> b_sa_qg = mkbuf(Q4_SA_NH * 512 * 2), b_sa_q = mkbuf(Q4_SA_NH * 256 * 2), b_sa_g = mkbuf(Q4_SA_NH * 256 * 2);
-        id<MTLBuffer> b_sa_k = mkbuf(Q4_SA_NKV * 256 * 2), b_sa_v = mkbuf(Q4_SA_NKV * 256 * 2), b_sa_o = mkbuf(Q4_SA_NH * 256 * 2);
-        id<MTLBuffer> b_exp_gu = mkbuf(Q4_TOPK * 2 * Q4_MOE_I * 2), b_exp_out = mkbuf(Q4_TOPK * Q4_H * 2);
-        id<MTLBuffer> b_sh_g = mkbuf(Q4_MOE_I * 2), b_sh_u = mkbuf(Q4_MOE_I * 2), b_sh_o = mkbuf(Q4_H * 2);
+        auto mkbuf_priv = [&](size_t bytes) { return [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate]; };
+        id<MTLBuffer> b_hc = mkbuf_priv(Q4_HCH * 2), b_hn = mkbuf_priv(Q4_HCH * 2), b_hc_down = mkbuf_priv(Q4_HC_LR * 2);
+        id<MTLBuffer> b_hc_up = mkbuf_priv(Q4_HCH * 2), b_x = mkbuf_priv(Q4_H * 2), b_y = mkbuf_priv(Q4_H * 2);
+        id<MTLBuffer> b_qkv_raw = mkbuf_priv(Q4_LA_QKV * 2), b_qkv = mkbuf_priv(Q4_LA_QKV * 2), b_z = mkbuf_priv(Q4_LA_V * 2), b_la_o = mkbuf_priv(Q4_LA_V * 2);
+        id<MTLBuffer> b_sa_qg = mkbuf_priv(Q4_SA_NH * 512 * 2), b_sa_q = mkbuf_priv(Q4_SA_NH * 256 * 2), b_sa_g = mkbuf_priv(Q4_SA_NH * 256 * 2);
+        id<MTLBuffer> b_sa_k = mkbuf_priv(Q4_SA_NKV * 256 * 2), b_sa_v = mkbuf_priv(Q4_SA_NKV * 256 * 2), b_sa_o = mkbuf_priv(Q4_SA_NH * 256 * 2);
+        id<MTLBuffer> b_exp_gu = mkbuf_priv(Q4_TOPK * 2 * Q4_MOE_I * 2), b_exp_out = mkbuf_priv(Q4_TOPK * Q4_H * 2);
+        id<MTLBuffer> b_sh_g = mkbuf_priv(Q4_MOE_I * 2), b_sh_u = mkbuf_priv(Q4_MOE_I * 2), b_sh_o = mkbuf_priv(Q4_H * 2);
         id<MTLBuffer> b_ple_emb = mkbuf(Q4_H * 2), b_ple_k = mkbuf(Q4_HCH * 2), b_ple_kn = mkbuf(Q4_HCH * 2);
         id<MTLBuffer> b_ple_qn = mkbuf(Q4_HCH * 2), b_ple_v = mkbuf(Q4_H * 2), b_ple_gv = mkbuf(Q4_HCH * 2), b_ple_gvn = mkbuf(Q4_HCH * 2);
         id<MTLBuffer> b_x_h4 = mkbuf(Q4_HCH * 2);
-        id<MTLBuffer> b_exp_mid_h4 = mkbuf(Q4_TOPK * Q4_MOE_I * 2);
+        id<MTLBuffer> b_exp_mid_h4 = mkbuf_priv(Q4_TOPK * Q4_MOE_I * 2);
         id<MTLBuffer> b_inj = mkbuf(Q4_HC * 4), b_ab = mkbuf(64 * 4), b_router = mkbuf(Q4_E * 4);
         id<MTLBuffer> b_topk_w = mkbuf(Q4_TOPK * 4), b_topk_ids = mkbuf(Q4_TOPK * 4), b_sh_gl = mkbuf(4);
-        id<MTLBuffer> b_logits = mkbuf((size_t)V * 4), b_token_id = mkbuf(4), b_pos = mkbuf(4);
+        id<MTLBuffer> b_logits = mkbuf_priv((size_t)V * 4), b_token_id = mkbuf(4), b_pos = mkbuf(4);
 
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
         fprintf(stderr, "[VortexQ Metal Qwen4-35B-A3B] Loaded in %.2fs | Active GPU alloc: %.2f GiB (slots=%d x ctx=%d INT4 KV%s)\n",
@@ -1157,6 +1189,17 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:5];
                         [enc setBuffer:out_b offset:0 atIndex:6];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                    } else if (w.qtype == TYPE_VQ4) {
+                        [enc setComputePipelineState:pso_moe_vq4];
+                        [enc setBuffer:b_topk_ids offset:0 atIndex:0];
+                        [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
+                        [enc setBuffer:vxq_buf offset:w.s1_off atIndex:2];
+                        [enc setBuffer:vxq_buf offset:w.i0_off atIndex:3];
+                        [enc setBuffer:vxq_buf offset:w.i1_off atIndex:4];
+                        [enc setBuffer:vxq_buf offset:cb4_h2_off atIndex:5];
+                        [enc setBuffer:xh4 offset:0 atIndex:6];
+                        [enc setBuffer:out_b offset:0 atIndex:7];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:8];
                     } else {
                         [enc setComputePipelineState:pso_moe_vq2];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
@@ -1258,7 +1301,22 @@ int main(int argc, char** argv) {
                 r_str(req_prompt); r_push(im_end); r_str("\n");
                 r_push(im_start); r_str("assistant\n");
             } else {
-                r_str(req_prompt);
+                const std::string pad_tag = "<|image_pad|>";
+                size_t pad_pos = (r_nvis > 0) ? req_prompt.find(pad_tag) : std::string::npos;
+                if (r_nvis > 0 && pad_pos != std::string::npos) {
+                    r_str(req_prompt.substr(0, pad_pos));
+                    r_push(vis_start);
+                    for (int v = 0; v < r_nvis; ++v) r_push(img_pad, v);
+                    r_push(vis_end);
+                    r_str(req_prompt.substr(pad_pos + pad_tag.size()));
+                } else {
+                    if (r_nvis > 0) {
+                        r_push(vis_start);
+                        for (int v = 0; v < r_nvis; ++v) r_push(img_pad, v);
+                        r_push(vis_end);
+                    }
+                    r_str(req_prompt);
+                }
             }
 
             auto t_pf0 = std::chrono::steady_clock::now();
@@ -1274,15 +1332,22 @@ int main(int argc, char** argv) {
                 fill_ple_into(r_ids[i], ep + i * Q4_H);
             }
             {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                for (size_t i = 0; i < n_p; ++i) {
-                    encode_token_step(enc, b_tok_a, i * 4, b_pos_a, i * 4,
-                                      b_ple_a, i * Q4_H * 2, r_vmap[i], (i + 1 == n_p));
+                // Chunk the prefill into small command buffers (32 tokens each) instead
+                // of one monolithic CB: Metal's automatic hazard tracking degrades badly
+                // for very long encoders (1000+ tokens), so short CBs keep it cheap.
+                const size_t kPrefillChunk = 32;
+                for (size_t c0 = 0; c0 < n_p; c0 += kPrefillChunk) {
+                    size_t c1 = std::min(n_p, c0 + kPrefillChunk);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (size_t i = c0; i < c1; ++i) {
+                        encode_token_step(enc, b_tok_a, i * 4, b_pos_a, i * 4,
+                                          b_ple_a, i * Q4_H * 2, r_vmap[i], (i + 1 == n_p));
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
                 }
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
             }
             int r_pos = (int)n_p;
             int r_next = *(int*)b_token_id.contents;
@@ -1346,7 +1411,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Pipelined Prefill: ALL prompt tokens encoded into a SINGLE command buffer (0 per-token CPU stalls!)
+        // Pipelined Prefill: prompt tokens in 32-token command buffers (see run_request)
         auto t_pf0 = std::chrono::steady_clock::now();
         size_t n_prompt = prompt_ids.size();
         id<MTLBuffer> b_tok_all = mkbuf(n_prompt * 4);
@@ -1361,15 +1426,19 @@ int main(int argc, char** argv) {
             fill_ple_into(prompt_ids[i], ple_all_p + i * Q4_H);
         }
         {
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (size_t i = 0; i < n_prompt; ++i) {
-                encode_token_step(enc, b_tok_all, i * 4, b_pos_all, i * 4,
-                                  b_ple_all, i * Q4_H * 2, vis_map[i], (i + 1 == n_prompt));
+            const size_t kPrefillChunk = 32;
+            for (size_t c0 = 0; c0 < n_prompt; c0 += kPrefillChunk) {
+                size_t c1 = std::min(n_prompt, c0 + kPrefillChunk);
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (size_t i = c0; i < c1; ++i) {
+                    encode_token_step(enc, b_tok_all, i * 4, b_pos_all, i * 4,
+                                      b_ple_all, i * Q4_H * 2, vis_map[i], (i + 1 == n_prompt));
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
         }
         int pos = (int)n_prompt;
         int next_tok = *(int*)b_token_id.contents;

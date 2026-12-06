@@ -53,6 +53,7 @@ constexpr int Q4_MOE_I = 512;
 constexpr int Q4_LA_KH = 16;
 constexpr int Q4_LA_VH = 32;
 constexpr int Q4_LA_D = 128;
+constexpr int Q4_LA_K = Q4_LA_KH * Q4_LA_D;                              // 2048 (K offset in qkv)
 constexpr int Q4_LA_QKV = Q4_LA_KH * Q4_LA_D * 2 + Q4_LA_VH * Q4_LA_D;  // 8192
 constexpr int Q4_LA_V = Q4_LA_VH * Q4_LA_D;                              // 4096
 constexpr int Q4_SA_NH = 16;
@@ -149,6 +150,7 @@ class BPETokenizer {
 public:
     std::vector<std::string> id_to_token;
     std::unordered_map<std::string, int> token_to_id;
+    std::vector<std::pair<std::string, int>> special_tokens;
     std::unordered_map<uint64_t, std::pair<int, int>> merges;
     std::string byte_to_utf8[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte;
@@ -193,6 +195,19 @@ public:
             memcpy(&a, ptr, 4); memcpy(&b, ptr + 4, 4); memcpy(&ab, ptr + 8, 4); ptr += 12;
             merges[((uint64_t)a << 32) | (uint64_t)b] = {(int)r, (int)ab};
         }
+        static const char* kSpecials[] = {
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<tool_response>", "</tool_response>"
+        };
+        special_tokens.clear();
+        for (const char* s : kSpecials) {
+            auto it = token_to_id.find(s);
+            if (it != token_to_id.end()) special_tokens.emplace_back(s, it->second);
+        }
+        std::sort(special_tokens.begin(), special_tokens.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
     int special_id(const std::string& tok) const {
@@ -226,6 +241,19 @@ public:
         std::vector<int> out;
         size_t i = 0;
         while (i < text.size()) {
+            if (text[i] == '<') {
+                bool matched = false;
+                for (const auto& sp : special_tokens) {
+                    if (i + sp.first.size() <= text.size() &&
+                        text.compare(i, sp.first.size(), sp.first) == 0) {
+                        out.push_back(sp.second);
+                        i += sp.first.size();
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
             size_t j = i;
             if (text[j] == '\n' || text[j] == '\r') {
                 while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
@@ -604,18 +632,20 @@ __global__ void gated_delta_rule_kernel(
     float decay = __expf(-__expf(A_log[vh]) * sp);
 
     float* S = state + (size_t)vh * 128 * 128;
-    // Pass 1: decay S and compute kv_mem[dv] = sum_dk S[dk, dv] * k[dk]
+    // Register-resident 1-pass DeltaNet: reads S ONCE, writes S ONCE (halves HBM traffic 240 -> 120 MB/tok!)
+    float s_reg[128];
     float kv_mem = 0.0f;
+    #pragma unroll 4
     for (int dk = 0; dk < 128; ++dk) {
         float s_val = S[dk * 128 + dv] * decay;
-        S[dk * 128 + dv] = s_val;
+        s_reg[dk] = s_val;
         kv_mem = fmaf(s_val, sk[dk], kv_mem);
     }
     float delta = (vv - kv_mem) * beta;
-    // Pass 2: update S and compute out[dv] = sum_dk S[dk, dv] * q[dk]
     float o_val = 0.0f;
+    #pragma unroll 4
     for (int dk = 0; dk < 128; ++dk) {
-        float s_val = fmaf(sk[dk], delta, S[dk * 128 + dv]);
+        float s_val = fmaf(sk[dk], delta, s_reg[dk]);
         S[dk * 128 + dv] = s_val;
         o_val = fmaf(s_val, sq[dk], o_val);
     }
@@ -948,6 +978,69 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_kernel(
     }
 }
 
+// Batched top-8 MoE VQ4 dp4a GEMV (for RCO high-precision down_proj / sensitive layers)
+__global__ void __launch_bounds__(256) moe_vq4_dp4a_kernel(
+    int M, int K, bool per_slot_x,
+    const int* __restrict__ topk_ids,
+    const half* __restrict__ s0_all, const half* __restrict__ s1_all,
+    const uint32_t* __restrict__ i0_all, const uint32_t* __restrict__ i1_all,
+    const int* __restrict__ cb4_i1, float cb4_scale,
+    const int4* __restrict__ x_i8_4, const float* __restrict__ x_scales,
+    half* __restrict__ out_all) {
+    __shared__ int sm_cb[256];
+    int tid = threadIdx.x;
+    sm_cb[tid] = cb4_i1[tid];
+    __syncthreads();
+
+    int slot = blockIdx.y;
+    int expert = topk_ids[slot];
+    int warp = tid >> 5, lane = tid & 31;
+    int row0 = (blockIdx.x * 8 + warp) * 2;
+    if (row0 >= M) return;
+
+    int n_u32 = K >> 4, n_groups = K >> 7;
+    size_t e_s_off = (size_t)expert * M * n_groups + (size_t)row0 * n_groups;
+    size_t e_i_off = (size_t)expert * M * n_u32 + (size_t)row0 * n_u32;
+    const half* rs0 = s0_all + e_s_off;
+    const half* rs1 = s1_all + e_s_off;
+    const uint32_t* ri0 = i0_all + e_i_off;
+    const uint32_t* ri1 = i1_all + e_i_off;
+    const int4* x4 = per_slot_x ? (x_i8_4 + (size_t)slot * (K >> 4)) : x_i8_4;
+    const float* xsc_p = per_slot_x ? (x_scales + (size_t)slot * (K >> 8)) : x_scales;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int idx = lane; idx < n_u32; idx += 32) {
+        int4 xv = __ldg(x4 + idx);
+        float xsc = __ldg(xsc_p + (idx >> 4));
+        int g = idx >> 3;
+        uint32_t q00 = __ldg(ri0 + idx), q01 = __ldg(ri1 + idx);
+        uint32_t q10 = __ldg(ri0 + n_u32 + idx), q11 = __ldg(ri1 + n_u32 + idx);
+        float s00 = __half2float(__ldg(rs0 + g)) * xsc;
+        float s01 = __half2float(__ldg(rs1 + g)) * xsc;
+        float s10 = __half2float(__ldg(rs0 + n_groups + g)) * xsc;
+        float s11 = __half2float(__ldg(rs1 + n_groups + g)) * xsc;
+        int d00 = dp4a(sm_cb[q00 & 255], xv.x, dp4a(sm_cb[(q00 >> 8) & 255], xv.y,
+                  dp4a(sm_cb[(q00 >> 16) & 255], xv.z, dp4a(sm_cb[q00 >> 24], xv.w, 0))));
+        int d01 = dp4a(sm_cb[q01 & 255], xv.x, dp4a(sm_cb[(q01 >> 8) & 255], xv.y,
+                  dp4a(sm_cb[(q01 >> 16) & 255], xv.z, dp4a(sm_cb[q01 >> 24], xv.w, 0))));
+        int d10 = dp4a(sm_cb[q10 & 255], xv.x, dp4a(sm_cb[(q10 >> 8) & 255], xv.y,
+                  dp4a(sm_cb[(q10 >> 16) & 255], xv.z, dp4a(sm_cb[q10 >> 24], xv.w, 0))));
+        int d11 = dp4a(sm_cb[q11 & 255], xv.x, dp4a(sm_cb[(q11 >> 8) & 255], xv.y,
+                  dp4a(sm_cb[(q11 >> 16) & 255], xv.z, dp4a(sm_cb[q11 >> 24], xv.w, 0))));
+        acc0 = fmaf(s00, (float)d00, fmaf(s01, (float)d01, acc0));
+        acc1 = fmaf(s10, (float)d10, fmaf(s11, (float)d11, acc1));
+    }
+    for (int m = 16; m > 0; m >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, m);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, m);
+    }
+    if (lane == 0) {
+        half* dst = out_all + (size_t)slot * M;
+        dst[row0] = __float2half(acc0 * cb4_scale);
+        if (row0 + 1 < M) dst[row0 + 1] = __float2half(acc1 * cb4_scale);
+    }
+}
+
 // Batched SwiGLU + RHT-256 -> int8 for 8 experts (gate_up[slot, 0..511] = gate, [512..1023] = up)
 // grid = (2, 8), block = (32)
 __global__ void moe_swiglu_rht256_i8_kernel(
@@ -1042,12 +1135,18 @@ __global__ void ple_dilated_conv_add_kernel(
     hc[c] = __float2half(__half2float(hc[c]) + __half2float(gv[c]) + cy);
 }
 
-__global__ void argmax_kernel(const float* __restrict__ logits, int V, int* __restrict__ d_out_tok) {
+// 2-stage parallel argmax across 32 CTAs (8192 threads -> ~10x faster than 1-CTA scan on V=248320!)
+static constexpr int ARGMAX_CTAS = 32;
+
+__global__ void argmax_stage1_kernel(
+    const float* __restrict__ logits, int V,
+    float* __restrict__ block_val, int* __restrict__ block_idx) {
     __shared__ float sm_val[8];
     __shared__ int sm_idx[8];
     int tid = threadIdx.x;
+    int stride = ARGMAX_CTAS * 256;
     float best_v = -1e30f; int best_i = 0;
-    for (int i = tid; i < V; i += 256) {
+    for (int i = blockIdx.x * 256 + tid; i < V; i += stride) {
         float v = __ldg(logits + i);
         if (v > best_v) { best_v = v; best_i = i; }
     }
@@ -1061,8 +1160,22 @@ __global__ void argmax_kernel(const float* __restrict__ logits, int V, int* __re
     if (tid == 0) {
         float fv = sm_val[0]; int fi = sm_idx[0];
         for (int w = 1; w < 8; ++w) if (sm_val[w] > fv) { fv = sm_val[w]; fi = sm_idx[w]; }
-        *d_out_tok = fi;
+        block_val[blockIdx.x] = fv;
+        block_idx[blockIdx.x] = fi;
     }
+}
+
+__global__ void argmax_stage2_kernel(
+    const float* __restrict__ block_val, const int* __restrict__ block_idx, int* __restrict__ d_out_tok) {
+    int lane = threadIdx.x;
+    float best_v = block_val[lane];
+    int best_i = block_idx[lane];
+    for (int m = 16; m > 0; m >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        int oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) *d_out_tok = best_i;
 }
 
 #include "vortexq_prefill.cuh"
@@ -1388,6 +1501,9 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_logits, V * 4));
     CUDA_CHECK(cudaMalloc(&d_token_id, 4));
     CUDA_CHECK(cudaMalloc(&d_pos, 4));
+    float* d_am_val = nullptr; int* d_am_idx = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_am_val, ARGMAX_CTAS * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_am_idx, ARGMAX_CTAS * sizeof(int)));
 
     // FlashDecoding 32-split scratch buffers (516 KB total!)
     float *d_fd_acc = nullptr, *d_fd_m = nullptr, *d_fd_l = nullptr;
@@ -1611,6 +1727,11 @@ int main(int argc, char** argv) {
                     2 * Q4_MOE_I, Q4_H, false, d_topk_ids, lw.moe_gu.s0,
                     (const uint32_t*)lw.moe_gu.i0, (const uint16_t*)lw.moe_gu.i1,
                     d_cb8_i2, cb8_scale, (const int4*)d_x_i8, d_x_sc, d_exp_gu);
+            } else if (lw.moe_gu.qtype == TYPE_VQ4) {
+                moe_vq4_dp4a_kernel<<<g_gu, 256, 0, stream>>>(
+                    2 * Q4_MOE_I, Q4_H, false, d_topk_ids, lw.moe_gu.s0, lw.moe_gu.s1,
+                    (const uint32_t*)lw.moe_gu.i0, (const uint32_t*)lw.moe_gu.i1,
+                    d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_exp_gu);
             } else {
                 moe_vq2_dp4a_kernel<<<g_gu, 256, 0, stream>>>(
                     2 * Q4_MOE_I, Q4_H, false, d_topk_ids, lw.moe_gu.s0,
@@ -1624,6 +1745,11 @@ int main(int argc, char** argv) {
                     Q4_H, Q4_MOE_I, true, d_topk_ids, lw.moe_dn.s0,
                     (const uint32_t*)lw.moe_dn.i0, (const uint16_t*)lw.moe_dn.i1,
                     d_cb8_i2, cb8_scale, (const int4*)d_exp_mid_i8, d_exp_mid_sc, d_exp_out);
+            } else if (lw.moe_dn.qtype == TYPE_VQ4) {
+                moe_vq4_dp4a_kernel<<<g_dn, 256, 0, stream>>>(
+                    Q4_H, Q4_MOE_I, true, d_topk_ids, lw.moe_dn.s0, lw.moe_dn.s1,
+                    (const uint32_t*)lw.moe_dn.i0, (const uint32_t*)lw.moe_dn.i1,
+                    d_cb4_i1, cb4_scale, (const int4*)d_exp_mid_i8, d_exp_mid_sc, d_exp_out);
             } else {
                 moe_vq2_dp4a_kernel<<<g_dn, 256, 0, stream>>>(
                     Q4_H, Q4_MOE_I, true, d_topk_ids, lw.moe_dn.s0,
@@ -1643,7 +1769,8 @@ int main(int argc, char** argv) {
             vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
                 V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
                 d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
-            argmax_kernel<<<1, 256, 0, stream>>>(d_logits, V, d_token_id);
+            argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
+            argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_token_id);
         }
     };
 
@@ -1758,14 +1885,11 @@ int main(int argc, char** argv) {
                 launch_vq4_batch(B, lw.la_z, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_z, stream);
                 fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_a, pf_x, pf_ab_a);
                 fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_b, pf_x, pf_ab_b);
-                for (int b = 0; b < B; ++b) {
-                    la_conv1d_silu_kernel<<<Q4_LA_QKV / 256, 256, 0, stream>>>(
-                        pf_qkv_raw + (size_t)b * Q4_LA_QKV, lw.la_conv1d, la_conv_st[l], pf_qkv + (size_t)b * Q4_LA_QKV);
-                    gated_delta_rule_kernel<<<Q4_LA_VH, 128, 0, stream>>>(
-                        pf_qkv + (size_t)b * Q4_LA_QKV, pf_z + (size_t)b * Q4_LA_V,
-                        pf_ab_a + (size_t)b * 32, pf_ab_b + (size_t)b * 32,
-                        lw.la_A_log, lw.la_dt_bias, lw.la_norm, hdr.rms_norm_eps, la_state[l], pf_la_o + (size_t)b * Q4_LA_V);
-                }
+                la_conv1d_silu_batch_kernel<<<Q4_LA_QKV / 256, 256, 0, stream>>>(
+                    B, pf_qkv_raw, lw.la_conv1d, la_conv_st[l], pf_qkv);
+                gated_delta_rule_batch_kernel<<<Q4_LA_VH, 128, 0, stream>>>(
+                    B, pf_qkv, pf_z, pf_ab_a, pf_ab_b,
+                    lw.la_A_log, lw.la_dt_bias, lw.la_norm, hdr.rms_norm_eps, la_state[l], pf_la_o);
                 rht256_i8_batch_kernel<<<dim3(Q4_LA_V / 256, B), 32, 0, stream>>>(pf_la_o, Q4_LA_V, d_signs, pf_x_i8, pf_x_sc);
                 launch_vq4_batch(B, lw.la_out, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_y, stream);
             } else {
@@ -1808,6 +1932,11 @@ int main(int argc, char** argv) {
                     2 * Q4_MOE_I, Q4_H, false, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
                     lw.moe_gu.s0, (const uint32_t*)lw.moe_gu.i0, (const uint16_t*)lw.moe_gu.i1,
                     d_cb8_i2, cb8_scale, (const int4*)pf_x_i8, pf_x_sc, pf_exp_gu);
+            } else if (lw.moe_gu.qtype == TYPE_VQ4) {
+                moe_vq4_dp4a_grouped_kernel<<<gg_gu, 256, 0, stream>>>(
+                    2 * Q4_MOE_I, Q4_H, false, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_gu.s0, lw.moe_gu.s1, (const uint32_t*)lw.moe_gu.i0, (const uint32_t*)lw.moe_gu.i1,
+                    d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_exp_gu);
             } else {
                 moe_vq2_dp4a_grouped_kernel<<<gg_gu, 256, 0, stream>>>(
                     2 * Q4_MOE_I, Q4_H, false, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
@@ -1821,6 +1950,11 @@ int main(int argc, char** argv) {
                     Q4_H, Q4_MOE_I, true, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
                     lw.moe_dn.s0, (const uint32_t*)lw.moe_dn.i0, (const uint16_t*)lw.moe_dn.i1,
                     d_cb8_i2, cb8_scale, (const int4*)pf_exp_mid_i8, pf_exp_mid_sc, pf_exp_out);
+            } else if (lw.moe_dn.qtype == TYPE_VQ4) {
+                moe_vq4_dp4a_grouped_kernel<<<gg_dn, 256, 0, stream>>>(
+                    Q4_H, Q4_MOE_I, true, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_dn.s0, lw.moe_dn.s1, (const uint32_t*)lw.moe_dn.i0, (const uint32_t*)lw.moe_dn.i1,
+                    d_cb4_i1, cb4_scale, (const int4*)pf_exp_mid_i8, pf_exp_mid_sc, pf_exp_out);
             } else {
                 moe_vq2_dp4a_grouped_kernel<<<gg_dn, 256, 0, stream>>>(
                     Q4_H, Q4_MOE_I, true, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
@@ -1856,8 +1990,16 @@ int main(int argc, char** argv) {
             pstr(req_prompt); ptok(im_end); pstr("\n");
             ptok(im_start); pstr("assistant\n");
         } else {
-            if (req_nvis > 0) { ptok(vis_start); for (int v = 0; v < req_nvis; ++v) ptok(img_pad, v); ptok(vis_end); }
-            pstr(req_prompt);
+            const std::string pad_tag = "<|image_pad|>";
+            size_t pad_pos = (req_nvis > 0) ? req_prompt.find(pad_tag) : std::string::npos;
+            if (req_nvis > 0 && pad_pos != std::string::npos) {
+                pstr(req_prompt.substr(0, pad_pos));
+                ptok(vis_start); for (int v = 0; v < req_nvis; ++v) ptok(img_pad, v); ptok(vis_end);
+                pstr(req_prompt.substr(pad_pos + pad_tag.size()));
+            } else {
+                if (req_nvis > 0) { ptok(vis_start); for (int v = 0; v < req_nvis; ++v) ptok(img_pad, v); ptok(vis_end); }
+                pstr(req_prompt);
+            }
         }
 
         auto t_pf0 = std::chrono::steady_clock::now();
@@ -1938,12 +2080,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Single-shot mode (uses already-encoded image if provided)
+    // Single-shot mode (uses batched prefill chunking + already-encoded image if provided)
     auto t_pf0 = std::chrono::steady_clock::now();
+    int n_pf_ss = std::min((int)prompt_ids.size(), max_ctx);
     int pos = 0;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        int tid = prompt_ids[i];
-        int vidx = vis_map[i];
+    while (pos + 1 < n_pf_ss) {
+        int chunk = std::min(PF_MAX_B, (n_pf_ss - 1) - pos);
+        run_prefill_chunk(prompt_ids, vis_map, d_vis_embeds, pos, chunk);
+        pos += chunk;
+    }
+    if (pos < n_pf_ss) {
+        int tid = prompt_ids[pos];
+        int vidx = vis_map[pos];
         upload_ple_for_token(tid);
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
         if (vidx >= 0) {
@@ -1951,7 +2099,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaGraphLaunch(exec_pf_vis, stream));
         } else {
             CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaGraphLaunch((i + 1 == prompt_ids.size()) ? exec_dec : exec_pf, stream));
+            CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
         }
         pos++;
     }
