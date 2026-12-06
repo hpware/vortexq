@@ -37,6 +37,7 @@ hf_cache_vol = modal.Volume.from_name("vortexq-hf-cache", create_if_missing=True
 def compress_qwen4(
     model_id: str = "Qwen/Qwen4-35B-A3B",
     hf_repo: str = "yuanhau/Qwen4-35B-A3B-VortexQ",
+    out_prefix: str = "Qwen4-35B-A3B",
 ) -> dict:
     import gc
     import json
@@ -96,9 +97,9 @@ def compress_qwen4(
         return handles[fname].get_tensor(name)
 
     tok_blob = vxq.pack_tokenizer_blob(local_dir)
-    out_name = "Qwen4-35B-A3B-vxq2-turbo.vxq"
+    out_name = f"{out_prefix}-vxq2-turbo.vxq"
     out_path = Path("/tmp") / out_name
-    ngram_name = "Qwen4-35B-A3B-ngram.int4"
+    ngram_name = f"{out_prefix}-ngram.int4"
     ngram_path = Path("/tmp") / ngram_name
 
     # Pack Qwen4-specific header using VXQWriter (architecture fields stored in header + JSON config tensor!)
@@ -271,11 +272,37 @@ def compress_qwen4(
                 commit_message=f"Upload {fname} for VortexQ v2 Turbo Qwen4-35B-A3B",
             )
         readme = (
+            f"---\n"
+            f"license: apache-2.0\n"
+            f"base_model:\n"
+            f"  - {model_id}\n"
+            f"base_model_relation: quantized\n"
+            f"pipeline_tag: text-generation\n"
+            f"language:\n"
+            f"  - en\n"
+            f"  - zh\n"
+            f"tags:\n"
+            f"  - vortexq\n"
+            f"  - quantized\n"
+            f"  - vector-quantization\n"
+            f"  - hadamard\n"
+            f"  - qwen4\n"
+            f"  - moe\n"
+            f"  - cuda\n"
+            f"---\n\n"
             f"# {hf_repo.split('/')[-1]}\n\n"
-            f"Compressed `{model_id}` (70 GB BF16 → **{vxq_gb:.2f} GiB** GPU `.vxq` + **{ng_mb:.0f} MB** INT4 host N-gram table) "
-            f"using **VortexQ v2 Turbo** (from-scratch Block-256 RHT + 4,096-centroid Hadamard-8 Symmetry 8D-VQ at `1.625 bpw` + "
-            f"standalone `int8 dp4a` CUDA engine).\n\n"
-            f"- **Built with:** Gemini 4 Neon\n"
+            f"Compressed [`{model_id}`](https://huggingface.co/{model_id}) (70 GB BF16 + 41 GB PLE -> **{vxq_gb:.2f} GiB** GPU `.vxq` + **{ng_mb / 1024:.2f} GiB** INT4 host-mmap N-gram table, 0 MB VRAM) "
+            f"using **VortexQ v2 Turbo** (Block-256 RHT + 4,096-centroid Hadamard-8 Symmetry 8D-VQ at `1.625 bpw` + standalone `int8 dp4a` CUDA engine).\n\n"
+            f"- **Engine & Compressor:** [`https://github.com/hpware/vortexq`](https://github.com/hpware/vortexq)\n"
+            f"- **Note:** Text backbone only (`model.language_model.*`); vision encoder (`model.visual.*`) is omitted to fit in `<8 GiB` VRAM.\n"
+            f"- **Built with:** Gemini 4 Neon\n\n"
+            f"## Quickstart (RTX 3060 12 GB — ~69 tok/s @ 7.88 GiB VRAM)\n\n"
+            f"```bash\n"
+            f"git clone https://github.com/hpware/vortexq.git && cd vortexq\n"
+            f"make qwen4 ARCH=sm_86\n"
+            f"hf download {hf_repo} --local-dir ./models\n"
+            f"./vortexq_qwen4 ./models/{out_name} ./models/{ngram_name} -c 4096 -n 256 -p \"Hello!\"\n"
+            f"```\n"
         )
         api.upload_file(
             path_or_fileobj=readme.encode("utf-8"),
@@ -296,6 +323,10 @@ def compress_qwen4(
 
 
 @app.local_entrypoint()
-def main():
-    res = compress_qwen4.remote()
+def main(
+    model_id: str = "Qwen/Qwen4-35B-A3B",
+    hf_repo: str = "yuanhau/Qwen4-35B-A3B-VortexQ",
+    out_prefix: str = "Qwen4-35B-A3B",
+):
+    res = compress_qwen4.remote(model_id=model_id, hf_repo=hf_repo, out_prefix=out_prefix)
     print("RESULT:", res)
