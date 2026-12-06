@@ -12,137 +12,352 @@ import os
 import subprocess
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HTML_UI = """<!DOCTYPE html>
+HTML_UI = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>VortexQ v2 Turbo — Live Qwen4-35B-A3B Demo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>VortexQ · Qwen4-35B-A3B</title>
 <style>
-  :root { --bg: #0d1117; --card: #161b22; --sec: #21262d; --fg: #e6edf3; --muted: #8b949e; --border: #30363d; --accent: #3fb950; --blue: #58a6ff; --purple: #d2a8ff; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--fg); font-family: system-ui, -apple-system, sans-serif; min-height: 100vh; display: flex; flex-direction: column; }
-  header { padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--card); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-  .title { font-size: 16px; font-weight: 700; }
-  .pills { display: flex; gap: 8px; flex-wrap: wrap; font-family: ui-monospace, monospace; font-size: 12px; }
-  .pill { background: var(--sec); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; }
-  .pill.ok { border-color: var(--accent); color: var(--accent); }
-  main { flex: 1; max-width: 860px; width: 100%; margin: 0 auto; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
-  #chat { flex: 1; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
-  .msg { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); white-space: pre-wrap; line-height: 1.5; font-size: 14px; }
-  .msg.user { background: #1c2431; border-color: #2d4059; align-self: flex-end; max-width: 85%; }
-  .msg.bot { background: var(--card); align-self: stretch; }
-  .think { color: var(--purple); font-size: 12.5px; border-left: 2px solid var(--purple); padding-left: 10px; margin-bottom: 8px; }
-  .metrics { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--accent); }
-  .composer { display: flex; flex-direction: column; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
-  textarea { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; resize: vertical; min-height: 54px; }
-  .bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-  .bar-left { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
-  button { background: var(--blue); color: #0d1117; border: none; border-radius: 8px; padding: 8px 16px; font-weight: 700; cursor: pointer; font-size: 13px; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  input[type=number] { width: 72px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: ui-monospace, monospace; }
+  :root {
+    --bg: #0a0c10; --surface: #12161f; --surface2: #1a202c; --border: #262e3d;
+    --fg: #edf2f7; --muted: #8b95a5; --accent: #3b82f6; --green: #22c55e; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; }
+  .app { display: flex; flex-direction: column; height: 100dvh; max-width: 860px; margin: 0 auto; }
+
+  /* Header */
+  header {
+    flex-shrink: 0; padding: 12px 16px; padding-top: max(12px, env(safe-area-inset-top));
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    border-bottom: 1px solid var(--border); background: rgba(10, 12, 16, 0.9); backdrop-filter: blur(12px);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+  .hdr-right { display: flex; align-items: center; gap: 6px; }
+  .chip {
+    font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border); padding: 4px 8px; border-radius: 999px;
+  }
+  .chip.ok { color: var(--green); border-color: rgba(34,197,94,0.35); }
+  .icon-btn {
+    background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  .icon-btn:hover { color: var(--fg); border-color: #3b465a; }
+
+  /* Chat stream */
+  #chat {
+    flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 16px;
+    scroll-behavior: smooth;
+  }
+  .empty {
+    margin: auto; text-align: center; max-width: 380px; color: var(--muted); padding: 24px 12px;
+  }
+  .empty h2 { color: var(--fg); font-size: 18px; margin-bottom: 6px; letter-spacing: -0.02em; }
+  .empty p { font-size: 13px; line-height: 1.5; margin-bottom: 16px; }
+  .quick-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .qchip {
+    background: var(--surface); border: 1px solid var(--border); color: var(--fg);
+    padding: 7px 12px; border-radius: 999px; font-size: 12.5px; cursor: pointer;
+  }
+  .qchip:hover { border-color: var(--accent); }
+
+  .msg { display: flex; flex-direction: column; gap: 6px; animation: fadeIn 0.15s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .msg.user { align-items: flex-end; }
+  .bubble-user {
+    background: var(--accent); color: #fff; padding: 10px 14px; border-radius: 18px 18px 4px 18px;
+    max-width: 82%; font-size: 14.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  }
+  .user-img {
+    max-width: 220px; max-height: 220px; border-radius: 12px; border: 1px solid var(--border);
+    object-fit: cover; display: block;
+  }
+  .bubble-bot {
+    width: 100%; font-size: 14.5px; line-height: 1.6; color: var(--fg);
+  }
+  .think-box {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    margin-bottom: 10px; overflow: hidden;
+  }
+  .think-box summary {
+    padding: 7px 12px; font-size: 12px; font-weight: 600; color: var(--purple);
+    cursor: pointer; user-select: none; list-style: none; display: flex; align-items: center; gap: 6px;
+  }
+  .think-box summary::-webkit-details-marker { display: none; }
+  .think-body {
+    padding: 0 12px 10px; font-size: 12.5px; line-height: 1.5; color: var(--muted);
+    white-space: pre-wrap; border-top: 1px solid rgba(255,255,255,0.04); padding-top: 8px;
+  }
+  .ans-md p { margin-bottom: 8px; }
+  .ans-md p:last-child { margin-bottom: 0; }
+  .ans-md ul, .ans-md ol { margin: 6px 0 8px 20px; }
+  .ans-md li { margin-bottom: 4px; }
+  .ans-md code {
+    font-family: ui-monospace, monospace; font-size: 12.5px; background: var(--surface2);
+    padding: 2px 5px; border-radius: 5px;
+  }
+  .ans-md pre {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; overflow-x: auto; margin: 8px 0;
+  }
+  .ans-md pre code { background: transparent; padding: 0; }
+  .metrics {
+    margin-top: 8px; display: inline-flex; flex-wrap: wrap; gap: 10px;
+    font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; border-radius: 8px;
+  }
+  .metrics b { color: var(--green); font-weight: 600; }
+
+  /* Composer */
+  .composer-wrap {
+    flex-shrink: 0; padding: 10px 14px;
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
+    background: linear-gradient(180deg, rgba(10,12,16,0) 0%, var(--bg) 24%);
+  }
+  .composer {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.45);
+  }
+  .composer:focus-within { border-color: #3b82f6; }
+  .img-preview-row { display: none; align-items: center; gap: 8px; padding: 2px 4px; }
+  .img-preview-row.show { display: flex; }
+  .img-thumb { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; border: 1px solid var(--border); }
+  .img-rm {
+    background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; width: 22px; height: 22px; font-size: 13px; cursor: pointer;
+  }
+  .input-row { display: flex; align-items: flex-end; gap: 8px; }
+  textarea {
+    flex: 1; background: transparent; color: var(--fg); border: none; outline: none;
+    font: inherit; font-size: 15px; line-height: 1.4; resize: none; max-height: 140px; padding: 4px 2px;
+  }
+  textarea::placeholder { color: var(--muted); }
+  .attach-btn {
+    width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--fg); font-size: 17px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .send-btn {
+    width: 34px; height: 34px; border-radius: 10px; border: none;
+    background: var(--accent); color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 2px; font-size: 11.5px; color: var(--muted);
+  }
+  .toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  .toggle input { accent-color: var(--purple); }
+  .tok-sel {
+    background: transparent; color: var(--muted); border: none; font-family: ui-monospace, monospace;
+    font-size: 11.5px; outline: none; cursor: pointer;
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="title">VortexQ v2 Turbo · Qwen4-35B-A3B-Uncensored</div>
-  <div class="pills">
-    <span class="pill ok" id="vram-pill">VRAM: loading...</span>
-    <span class="pill">Vision + 2×64K INT4 KV</span>
-    <span class="pill">1.6 MB Standalone CUDA</span>
-  </div>
-</header>
-<main>
-  <div id="chat"></div>
-  <div class="composer">
-    <textarea id="prompt" placeholder="Ask anything (optional image below)..."></textarea>
-    <div class="bar">
-      <div class="bar-left">
-        <input type="file" id="img" accept="image/*">
-        <label>Max tokens: <input type="number" id="maxtok" value="256" min="16" max="2048"></label>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="dot"></div>
+      <div>
+        <div class="brand-name">VortexQ · Qwen4-35B-A3B</div>
+        <div class="brand-sub" id="vram-sub">Connecting...</div>
       </div>
-      <button id="send" onclick="sendMsg()">Send ↵</button>
+    </div>
+    <div class="hdr-right">
+      <span class="chip ok">Vision + 2×64K</span>
+      <button class="icon-btn" onclick="clearChat()">Clear</button>
+    </div>
+  </header>
+
+  <div id="chat">
+    <div class="empty" id="empty">
+      <h2>Qwen4-35B-A3B on RTX 3060</h2>
+      <p>1.625 bpw Hadamard-8 VQ15 · Standalone 1.6 MB CUDA engine · Vision + two 64K INT4 KV contexts in 9.0 GiB VRAM.</p>
+      <div class="quick-chips">
+        <button class="qchip" onclick="quick('Explain how Mixture-of-Experts works in 3 concise sentences.')">Explain MoE in 3 sentences</button>
+        <button class="qchip" onclick="quick('Write a fast Python quicksort in 10 lines.')">Python quicksort</button>
+        <button class="qchip" onclick="document.getElementById('img-input').click()">Upload an image 📷</button>
+      </div>
     </div>
   </div>
-</main>
+
+  <div class="composer-wrap">
+    <div class="composer">
+      <div class="img-preview-row" id="img-row">
+        <img class="img-thumb" id="img-thumb" alt="preview">
+        <span style="font-size:12px;color:var(--muted);" id="img-name"></span>
+        <button class="img-rm" onclick="clearImg()" title="Remove image">×</button>
+      </div>
+      <div class="input-row">
+        <input type="file" id="img-input" accept="image/*" style="display:none" onchange="onPickImg(this)">
+        <button class="attach-btn" onclick="document.getElementById('img-input').click()" title="Attach image">＋</button>
+        <textarea id="prompt" rows="1" placeholder="Message Qwen4-35B-A3B..."></textarea>
+        <button class="send-btn" id="send-btn" onclick="sendMsg()" title="Send">↑</button>
+      </div>
+      <div class="toolbar">
+        <label class="toggle"><input type="checkbox" id="think-toggle" checked> Thinking</label>
+        <select class="tok-sel" id="maxtok">
+          <option value="512">512 tok</option>
+          <option value="1024" selected>1024 tok</option>
+          <option value="2048">2048 tok</option>
+        </select>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
-fetch('/health').then(r=>r.json()).then(d=>{
-  document.getElementById('vram-pill').textContent = `VRAM: ${d.vram_used_gib} / ${d.vram_total_gib} GiB`;
+let pendingImgB64 = null, pendingImgUrl = null;
+const promptEl = document.getElementById('prompt');
+
+fetch('/health').then(r => r.json()).then(d => {
+  document.getElementById('vram-sub').textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
+}).catch(() => {
+  document.getElementById('vram-sub').textContent = 'Offline';
 });
 
-async function sendMsg() {
-  const promptEl = document.getElementById('prompt');
-  const text = promptEl.value.trim();
-  if (!text) return;
-  const maxTok = parseInt(document.getElementById('maxtok').value || '256', 10);
-  const fileInput = document.getElementById('img');
-  let imgB64 = null;
-  if (fileInput.files.length > 0) {
-    const buf = await fileInput.files[0].arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    imgB64 = btoa(bin);
-  }
-
-  const chat = document.getElementById('chat');
-  const uDiv = document.createElement('div');
-  uDiv.className = 'msg user';
-  uDiv.textContent = (imgB64 ? '[Image attached]\\n' : '') + text;
-  chat.appendChild(uDiv);
-
-  const bDiv = document.createElement('div');
-  bDiv.className = 'msg bot';
-  bDiv.innerHTML = '<div class="ans">...</div><div class="metrics">Prefilling...</div>';
-  chat.appendChild(bDiv);
-  promptEl.value = '';
-  fileInput.value = '';
-  const btn = document.getElementById('send');
-  btn.disabled = true;
-
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({prompt: text, max_tokens: maxTok, image_b64: imgB64})
-  });
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '', full = '';
-  while (true) {
-    const {value, done} = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, {stream: true});
-    const lines = buf.split('\\n');
-    buf = lines.pop();
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const ev = JSON.parse(line.slice(6));
-      if (ev.token) {
-        full += ev.token;
-        const m = full.match(/^<think>([\\s\\S]*?)(?:<\\/think>([\\s\\S]*))?$/);
-        if (m) {
-          bDiv.querySelector('.ans').innerHTML =
-            `<div class="think">${m[1].replace(/</g,'&lt;')}</div><div>${(m[2]||'').replace(/</g,'&lt;')}</div>`;
-        } else {
-          bDiv.querySelector('.ans').textContent = full;
-        }
-      } else if (ev.done) {
-        const pfTps = ev.pf_ms > 0 ? (ev.prompt_tokens / (ev.pf_ms / 1000)).toFixed(1) : '0';
-        const decTps = ev.dec_ms > 0 ? (ev.gen_tokens / (ev.dec_ms / 1000)).toFixed(2) : '0';
-        const visStr = ev.vis_ms > 0 ? ` | Vision: ${ev.vis_ms.toFixed(0)} ms` : '';
-        bDiv.querySelector('.metrics').textContent =
-          `TTFT: ${(ev.pf_ms + ev.vis_ms).toFixed(0)} ms${visStr} | Prefill: ${pfTps} tok/s (${ev.prompt_tokens} tok) | Decode: ${decTps} tok/s (${ev.gen_tokens} tok)`;
-      }
-    }
-  }
-  btn.disabled = false;
-}
-document.getElementById('prompt').addEventListener('keydown', e => {
+promptEl.addEventListener('input', () => {
+  promptEl.style.height = 'auto';
+  promptEl.style.height = Math.min(promptEl.scrollHeight, 140) + 'px';
+});
+promptEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); }
 });
+
+function quick(t) { promptEl.value = t; sendMsg(); }
+function clearChat() {
+  document.getElementById('chat').innerHTML = '';
+}
+
+async function onPickImg(input) {
+  if (!input.files || !input.files.length) return;
+  const f = input.files[0];
+  const buf = await f.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  pendingImgB64 = btoa(bin);
+  pendingImgUrl = URL.createObjectURL(f);
+  document.getElementById('img-thumb').src = pendingImgUrl;
+  document.getElementById('img-name').textContent = f.name;
+  document.getElementById('img-row').classList.add('show');
+}
+function clearImg() {
+  pendingImgB64 = null; pendingImgUrl = null;
+  document.getElementById('img-input').value = '';
+  document.getElementById('img-row').classList.remove('show');
+}
+
+function renderMd(s) {
+  let h = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  h = h.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
+  h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  h = h.replace(/^\s*[-*]\s+(.+)$/gm, '<li>$1</li>');
+  h = h.replace(/(<li>.*<\/li>)/gs, '<ul>$1</ul>');
+  h = h.replace(/\n\n+/g, '</p><p>');
+  return '<p>' + h.replace(/\n/g, '<br>') + '</p>';
+}
+
+async function sendMsg() {
+  const rawText = promptEl.value.trim();
+  if (!rawText && !pendingImgB64) return;
+  const empty = document.getElementById('empty');
+  if (empty) empty.remove();
+
+  const useThink = document.getElementById('think-toggle').checked;
+  const textToSend = useThink ? (rawText || 'Describe this image.') : ((rawText || 'Describe this image.') + ' /no_think');
+  const maxTok = parseInt(document.getElementById('maxtok').value, 10);
+  const imgB64 = pendingImgB64, imgUrl = pendingImgUrl;
+  clearImg();
+  promptEl.value = ''; promptEl.style.height = 'auto';
+
+  const chat = document.getElementById('chat');
+  const uMsg = document.createElement('div');
+  uMsg.className = 'msg user';
+  if (imgUrl) {
+    const im = document.createElement('img');
+    im.className = 'user-img'; im.src = imgUrl;
+    uMsg.appendChild(im);
+  }
+  if (rawText) {
+    const b = document.createElement('div');
+    b.className = 'bubble-user'; b.textContent = rawText;
+    uMsg.appendChild(b);
+  }
+  chat.appendChild(uMsg);
+
+  const bMsg = document.createElement('div');
+  bMsg.className = 'msg bot';
+  bMsg.innerHTML = `<div class="bubble-bot"><div class="ans-md" style="color:var(--muted)">Prefilling...</div></div>`;
+  chat.appendChild(bMsg);
+  chat.scrollTop = chat.scrollHeight;
+
+  const btn = document.getElementById('send-btn');
+  btn.disabled = true;
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt: textToSend, max_tokens: maxTok, image_b64: imgB64})
+    });
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', full = '';
+    const box = bMsg.querySelector('.bubble-bot');
+
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.token) {
+          full += ev.token;
+          const openThink = full.startsWith('<think>');
+          const closeIdx = full.indexOf('</think>');
+          if (openThink && closeIdx >= 0) {
+            const th = full.slice(7, closeIdx).trim();
+            const ans = full.slice(closeIdx + 8).trim();
+            box.innerHTML = (th ? `<details class="think-box"><summary>💭 Thought process (tap to expand)</summary><div class="think-body">${th.replace(/</g,'&lt;')}</div></details>` : '')
+              + `<div class="ans-md">${renderMd(ans)}</div>`;
+          } else if (openThink) {
+            const th = full.slice(7);
+            box.innerHTML = `<details class="think-box" open><summary>💭 Thinking...</summary><div class="think-body">${th.replace(/</g,'&lt;')}</div></details>`;
+          } else {
+            box.innerHTML = `<div class="ans-md">${renderMd(full)}</div>`;
+          }
+          chat.scrollTop = chat.scrollHeight;
+        } else if (ev.done) {
+          const pfTps = ev.pf_ms > 0 ? (ev.prompt_tokens / (ev.pf_ms / 1000)).toFixed(0) : '0';
+          const decTps = ev.dec_ms > 0 ? (ev.gen_tokens / (ev.dec_ms / 1000)).toFixed(1) : '0';
+          const vis = ev.vis_ms > 0 ? `<span>ViT <b>${ev.vis_ms.toFixed(0)}ms</b></span>` : '';
+          const m = document.createElement('div');
+          m.className = 'metrics';
+          m.innerHTML = `${vis}<span>TTFT <b>${(ev.pf_ms + ev.vis_ms).toFixed(0)}ms</b></span><span>Prefill <b>${pfTps} t/s</b></span><span>Decode <b>${decTps} t/s</b></span>`;
+          bMsg.appendChild(m);
+          chat.scrollTop = chat.scrollHeight;
+        }
+      }
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
 </script>
 </body>
 </html>
@@ -168,7 +383,7 @@ class VortexQDaemon:
         self.vram_total = float(parts[2]) if len(parts) > 2 else 0.0
         print(f"[VortexQ Server] Daemon READY | VRAM: {self.vram_used:.2f} / {self.vram_total:.2f} GiB", flush=True)
 
-    def stream_generate(self, prompt: str, max_tokens: int = 256, img_path: str = "-"):
+    def stream_generate(self, prompt: str, max_tokens: int = 1024, img_path: str = "-"):
         pbytes = prompt.encode("utf-8")
         with self.lock:
             hdr = f"{max_tokens}\t{img_path}\t{len(pbytes)}\n".encode("utf-8")
@@ -252,7 +467,7 @@ def main():
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
             if self.path == "/api/chat":
                 prompt = body.get("prompt", "")
-                max_tok = int(body.get("max_tokens", 256))
+                max_tok = int(body.get("max_tokens", 1024))
                 img_b64 = body.get("image_b64")
                 tmp_img = None
                 img_path = "-"
@@ -275,7 +490,7 @@ def main():
             elif self.path == "/v1/chat/completions":
                 msgs = body.get("messages", [])
                 prompt = "\n".join(m.get("content", "") for m in msgs if isinstance(m.get("content"), str))
-                max_tok = int(body.get("max_tokens", 256))
+                max_tok = int(body.get("max_tokens", 1024))
                 stream = bool(body.get("stream", False))
                 if stream:
                     self.send_response(200)
@@ -310,7 +525,7 @@ def main():
                 self._json(404, {"error": "not found"})
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[VortexQ Server] Listening on http://{args.host}:{args.port} (UI: / | Health: /health | API: /v1/chat/completions)", flush=True)
+    print(f"[VortexQ Server] Listening on http://{args.host}:{args.port}", flush=True)
     srv.serve_forever()
 
 

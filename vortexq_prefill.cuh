@@ -1,0 +1,365 @@
+#pragma once
+// Batched Prefill Kernels (B <= 16 tokens/chunk) for VortexQ Qwen4-35B-A3B
+// Reads every VQ4 backbone/attention/HC/shared-expert weight ONCE per B tokens,
+// and groups active MoE experts across the batch so shared experts are read ONCE!
+
+static constexpr int PF_MAX_B = 16;
+
+// Batched RHT-256 + int8 quantization: grid=(K/256, B), block=32
+__global__ void rht256_i8_batch_kernel(
+    const half* __restrict__ x_all, int K, const float* __restrict__ signs,
+    int2* __restrict__ out_i8, float* __restrict__ out_sc) {
+    int blk = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    int nblk = K >> 8;
+    const half* x = x_all + (size_t)b * K + blk * 256 + lane * 8;
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = __half2float(x[j]) * signs[lane * 8 + j];
+    fwht256_warp(v, lane);
+    quantize_block256_i8(v, lane, blk, out_i8 + (size_t)b * nblk * 32, out_sc + (size_t)b * nblk);
+}
+
+// Batched Group RMSNorm ((1 + w)): grid=(Q4_HC, B), block=256
+__global__ void qwen4_group_rmsnorm_batch_kernel(
+    const half* __restrict__ x_all, const float* __restrict__ w, int D, float eps, half* __restrict__ out_all) {
+    int g = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    const half* xg = x_all + ((size_t)b * Q4_HC + g) * D;
+    const float* wg = w + g * D;
+    half* yg = out_all + ((size_t)b * Q4_HC + g) * D;
+    __shared__ float red[8];
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += 256) { float v = __half2float(xg[i]); ss = fmaf(v, v, ss); }
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    float inv = rsqrtf((red[0]+red[1]+red[2]+red[3]+red[4]+red[5]+red[6]+red[7]) / (float)D + eps);
+    for (int i = tid; i < D; i += 256) yg[i] = __float2half(__half2float(xg[i]) * inv * (1.0f + wg[i]));
+}
+
+// Batched HC silu(x/4) + RHT256: grid=(1, B), block=32
+__global__ void hc_silu_div4_rht256_i8_batch_kernel(
+    const half* __restrict__ in_down, const float* __restrict__ signs,
+    int2* __restrict__ out_i8, float* __restrict__ out_sc) {
+    int b = blockIdx.y, lane = threadIdx.x;
+    const half* src = in_down + (size_t)b * Q4_HC_LR + lane * 8;
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float x = __half2float(src[j]) * 0.25f;
+        v[j] = (x / (1.0f + __expf(-x))) * signs[lane * 8 + j];
+    }
+    fwht256_warp(v, lane);
+    quantize_block256_i8(v, lane, 0, out_i8 + (size_t)b * 32, out_sc + b);
+}
+
+// Batched HC mix: grid=(Q4_H/256, B), block=256
+__global__ void hc_mix_batch_kernel(const half* __restrict__ hn_all, const half* __restrict__ up_all, half* __restrict__ out_x) {
+    int i = blockIdx.x * 256 + threadIdx.x, b = blockIdx.y;
+    if (i >= Q4_H) return;
+    const half* hn = hn_all + (size_t)b * Q4_HCH;
+    const half* up = up_all + (size_t)b * Q4_HCH;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < Q4_HC; ++s) {
+        float u = __half2float(up[s * Q4_H + i]);
+        acc = fmaf(1.0f / (1.0f + __expf(-u)), __half2float(hn[s * Q4_H + i]), acc);
+    }
+    out_x[(size_t)b * Q4_H + i] = __float2half(acc * 0.25f);
+}
+
+// Batched HC inject weights: grid=(Q4_HC, B), block=256
+__global__ void hc_inject_weights_batch_kernel(
+    const half* __restrict__ hn_all, const half* __restrict__ inj_w, float* __restrict__ out_inj) {
+    int s = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    const half* hn = hn_all + (size_t)b * Q4_HCH;
+    const half* wr = inj_w + s * Q4_HCH;
+    __shared__ float red[8];
+    float acc = 0.0f;
+    for (int i = tid; i < Q4_HCH; i += 256) acc = fmaf(__half2float(hn[i]), __half2float(wr[i]), acc);
+    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = (red[0]+red[1]+red[2]+red[3]+red[4]+red[5]+red[6]+red[7]) * 0.25f;
+        out_inj[b * Q4_HC + s] = 2.0f / (1.0f + __expf(-sum));
+    }
+}
+
+// Batched HC inject add: grid=(Q4_H/256, B), block=256
+__global__ void hc_inject_add_batch_kernel(half* __restrict__ hc_all, const half* __restrict__ y_all, const float* __restrict__ inj_all) {
+    int i = blockIdx.x * 256 + threadIdx.x, b = blockIdx.y;
+    if (i >= Q4_H) return;
+    half* hc = hc_all + (size_t)b * Q4_HCH;
+    float yv = __half2float(y_all[(size_t)b * Q4_H + i]);
+    const float* inj = inj_all + b * Q4_HC;
+    #pragma unroll
+    for (int s = 0; s < Q4_HC; ++s) {
+        hc[s * Q4_H + i] = __float2half(fmaf(yv, inj[s], __half2float(hc[s * Q4_H + i])));
+    }
+}
+
+// Batched FP16 GEMM: Y[B, M] = X[B, K] @ W[M, K]^T (loads W ONCE for all B tokens!)
+// grid=((M+7)/8), block=256
+__global__ void fp16_gemm_batch_kernel(
+    int B, int M, int K, const half* __restrict__ W, const half* __restrict__ x_all, float* __restrict__ out_all) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+    const half* wr = W + (size_t)row * K;
+    float acc[PF_MAX_B];
+    #pragma unroll
+    for (int b = 0; b < PF_MAX_B; ++b) acc[b] = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        float wv = __half2float(__ldg(wr + i));
+        for (int b = 0; b < B; ++b) acc[b] = fmaf(wv, __half2float(__ldg(x_all + (size_t)b * K + i)), acc[b]);
+    }
+    for (int b = 0; b < B; ++b) {
+        float a = acc[b];
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+        if (lane == 0) out_all[(size_t)b * M + row] = a;
+    }
+}
+
+// Batched VQ4 dp4a GEMM: reads VQ4 weights ONCE for all B <= 16 tokens!
+// grid=((M+7)/8), block=256 (1 row/warp, B tokens in registers)
+__global__ void __launch_bounds__(256) vq4_dp4a_batch_kernel(
+    int B, int M, int K,
+    const half* __restrict__ s0_all, const half* __restrict__ s1_all,
+    const uint32_t* __restrict__ i0_u32, const uint32_t* __restrict__ i1_u32,
+    const int* __restrict__ cb4_i1, float cb4_scale,
+    const int4* __restrict__ x_i8_all, const float* __restrict__ x_sc_all,
+    half* __restrict__ out_all) {
+    __shared__ int sm_cb[256];
+    int tid = threadIdx.x;
+    sm_cb[tid] = cb4_i1[tid];
+    __syncthreads();
+    int warp = tid >> 5, lane = tid & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+    int n_u32 = K >> 4, n_groups = K >> 7, n_blks = K >> 8;
+    const half* rs0 = s0_all + (size_t)row * n_groups;
+    const half* rs1 = s1_all + (size_t)row * n_groups;
+    const uint32_t* ri0 = i0_u32 + (size_t)row * n_u32;
+    const uint32_t* ri1 = i1_u32 + (size_t)row * n_u32;
+
+    float acc[PF_MAX_B];
+    #pragma unroll
+    for (int b = 0; b < PF_MAX_B; ++b) acc[b] = 0.0f;
+
+    for (int idx = lane; idx < n_u32; idx += 32) {
+        int g = idx >> 3, blk = idx >> 4;
+        uint32_t q0 = __ldg(ri0 + idx), q1 = __ldg(ri1 + idx);
+        float s0 = __half2float(__ldg(rs0 + g));
+        float s1 = __half2float(__ldg(rs1 + g));
+        int c00 = sm_cb[q0 & 255], c01 = sm_cb[(q0 >> 8) & 255], c02 = sm_cb[(q0 >> 16) & 255], c03 = sm_cb[q0 >> 24];
+        int c10 = sm_cb[q1 & 255], c11 = sm_cb[(q1 >> 8) & 255], c12 = sm_cb[(q1 >> 16) & 255], c13 = sm_cb[q1 >> 24];
+        for (int b = 0; b < B; ++b) {
+            int4 xv = __ldg(x_i8_all + (size_t)b * n_u32 + idx);
+            float xsc = __ldg(x_sc_all + (size_t)b * n_blks + blk);
+            int d0 = dp4a(c00, xv.x, dp4a(c01, xv.y, dp4a(c02, xv.z, dp4a(c03, xv.w, 0))));
+            int d1 = dp4a(c10, xv.x, dp4a(c11, xv.y, dp4a(c12, xv.z, dp4a(c13, xv.w, 0))));
+            acc[b] = fmaf(s0 * xsc, (float)d0, fmaf(s1 * xsc, (float)d1, acc[b]));
+        }
+    }
+    for (int b = 0; b < B; ++b) {
+        float a = acc[b];
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+        if (lane == 0) out_all[(size_t)b * M + row] = __float2half(a * cb4_scale);
+    }
+}
+
+// Batched top-8 router: grid=(B), block=256
+__global__ void moe_topk8_router_batch_kernel(
+    const float* __restrict__ logits_all, int* __restrict__ topk_ids_all, float* __restrict__ topk_w_all) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    __shared__ float s_val[256];
+    s_val[tid] = logits_all[(size_t)b * 256 + tid];
+    __syncthreads();
+    if (tid == 0) {
+        float mx = s_val[0];
+        for (int i = 1; i < 256; ++i) mx = fmaxf(mx, s_val[i]);
+        float sum_all = 0.0f;
+        for (int i = 0; i < 256; ++i) { s_val[i] = expf(s_val[i] - mx); sum_all += s_val[i]; }
+        float sum_top = 0.0f;
+        int* ids = topk_ids_all + b * Q4_TOPK;
+        float* ws = topk_w_all + b * Q4_TOPK;
+        for (int k = 0; k < Q4_TOPK; ++k) {
+            int bi = 0; float bv = -1.0f;
+            for (int i = 0; i < 256; ++i) if (s_val[i] > bv) { bv = s_val[i]; bi = i; }
+            ids[k] = bi; ws[k] = bv / sum_all; sum_top += ws[k]; s_val[bi] = -2.0f;
+        }
+        for (int k = 0; k < Q4_TOPK; ++k) ws[k] /= fmaxf(sum_top, 1e-8f);
+    }
+}
+
+// Group active (b, slot) pairs by expert_id on GPU (1 CTA of 1 thread, <5 us for B<=16!)
+__global__ void moe_group_experts_kernel(
+    int B, const int* __restrict__ topk_ids_all,
+    int* __restrict__ u_exp, int* __restrict__ u_off, int* __restrict__ u_cnt,
+    int* __restrict__ g_bs, int* __restrict__ d_n_unique) {
+    int total = B * Q4_TOPK;
+    int counts[256];
+    for (int e = 0; e < 256; ++e) counts[e] = 0;
+    for (int i = 0; i < total; ++i) counts[topk_ids_all[i]]++;
+    int nu = 0, off = 0;
+    int e_to_pos[256];
+    for (int e = 0; e < 256; ++e) {
+        if (counts[e] > 0) {
+            u_exp[nu] = e;
+            u_off[nu] = off;
+            u_cnt[nu] = counts[e];
+            e_to_pos[e] = off;
+            off += counts[e];
+            nu++;
+        }
+    }
+    for (int i = 0; i < total; ++i) {
+        int e = topk_ids_all[i];
+        g_bs[e_to_pos[e]++] = i;  // i = b * Q4_TOPK + slot
+    }
+    *d_n_unique = nu;
+}
+
+// Grouped MoE VQ15 dp4a GEMM: reads each unique active expert ONCE for all tokens routed to it!
+// grid=((M+7)/8, B*Q4_TOPK), block=256
+__global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
+    int M, int K, bool per_bs_x,
+    const int* __restrict__ d_n_unique,
+    const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
+    const int* __restrict__ g_bs,
+    const half* __restrict__ scales_all, const uint32_t* __restrict__ base_all, const uint16_t* __restrict__ sym_all,
+    const int2* __restrict__ cb8_i2, float cb8_scale,
+    const int4* __restrict__ x_i8_all, const float* __restrict__ x_sc_all,
+    half* __restrict__ out_all) {
+    int uid = blockIdx.y;
+    if (uid >= *d_n_unique) return;
+    __shared__ int2 sm_cb[256];
+    int tid = threadIdx.x;
+    sm_cb[tid] = cb8_i2[tid];
+    __syncthreads();
+
+    int warp = tid >> 5, lane = tid & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+
+    int expert = u_exp[uid];
+    int off = u_off[uid];
+    int cnt = min(PF_MAX_B, u_cnt[uid]);
+    int n_u32 = K >> 5, n_groups = K >> 7, n_x4 = K >> 4, n_blks = K >> 8;
+
+    const half* rs = scales_all + ((size_t)expert * M + row) * n_groups;
+    const uint32_t* rb = base_all + ((size_t)expert * M + row) * n_u32;
+    const uint16_t* ry = sym_all + ((size_t)expert * M + row) * n_u32;
+
+    int bs_list[PF_MAX_B];
+    float acc[PF_MAX_B];
+    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+
+    for (int idx = lane; idx < n_u32; idx += 32) {
+        uint32_t b4 = __ldg(rb + idx);
+        uint16_t y4 = __ldg(ry + idx);
+        float s = __half2float(__ldg(rs + (idx >> 2)));
+        int w_packed[8];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t fl, fh;
+            int2 c = sm_cb[(b4 >> (k * 8)) & 255u];
+            h8_flips((y4 >> (k * 4)) & 15u, fl, fh);
+            w_packed[2 * k + 0] = (int)((uint32_t)c.x ^ fl);
+            w_packed[2 * k + 1] = (int)((uint32_t)c.y ^ fh);
+        }
+        for (int j = 0; j < cnt; ++j) {
+            int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+            const int4* x4 = x_i8_all + (size_t)x_idx * n_x4;
+            int4 xa = __ldg(x4 + idx * 2 + 0), xb = __ldg(x4 + idx * 2 + 1);
+            float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 3));
+            int d = dp4a(w_packed[0], xa.x, dp4a(w_packed[1], xa.y, dp4a(w_packed[2], xa.z, dp4a(w_packed[3], xa.w, 0))));
+            d = dp4a(w_packed[4], xb.x, dp4a(w_packed[5], xb.y, dp4a(w_packed[6], xb.z, dp4a(w_packed[7], xb.w, d))));
+            acc[j] = fmaf(s * xsc, (float)d, acc[j]);
+        }
+    }
+    for (int j = 0; j < cnt; ++j) {
+        float a = acc[j];
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+        if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * cb8_scale);
+    }
+}
+
+// Grouped MoE VQ2 dp4a GEMM (edge layers 0 and 39)
+__global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
+    int M, int K, bool per_bs_x,
+    const int* __restrict__ d_n_unique,
+    const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
+    const int* __restrict__ g_bs,
+    const half* __restrict__ scales_all, const uint32_t* __restrict__ idx_all,
+    const int* __restrict__ cb4_i1, float cb4_scale,
+    const int4* __restrict__ x_i8_all, const float* __restrict__ x_sc_all,
+    half* __restrict__ out_all) {
+    int uid = blockIdx.y;
+    if (uid >= *d_n_unique) return;
+    __shared__ int sm_cb[256];
+    int tid = threadIdx.x;
+    sm_cb[tid] = cb4_i1[tid];
+    __syncthreads();
+
+    int warp = tid >> 5, lane = tid & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+
+    int expert = u_exp[uid], off = u_off[uid], cnt = min(PF_MAX_B, u_cnt[uid]);
+    int n_u32 = K >> 4, n_groups = K >> 7, n_blks = K >> 8;
+    const half* rs = scales_all + ((size_t)expert * M + row) * n_groups;
+    const uint32_t* ri = idx_all + ((size_t)expert * M + row) * n_u32;
+
+    int bs_list[PF_MAX_B];
+    float acc[PF_MAX_B];
+    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+
+    for (int idx = lane; idx < n_u32; idx += 32) {
+        uint32_t q = __ldg(ri + idx);
+        float s = __half2float(__ldg(rs + (idx >> 3)));
+        int c0 = sm_cb[q & 255], c1 = sm_cb[(q >> 8) & 255], c2 = sm_cb[(q >> 16) & 255], c3 = sm_cb[q >> 24];
+        for (int j = 0; j < cnt; ++j) {
+            int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+            int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
+            float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
+            int d = dp4a(c0, xv.x, dp4a(c1, xv.y, dp4a(c2, xv.z, dp4a(c3, xv.w, 0))));
+            acc[j] = fmaf(s * xsc, (float)d, acc[j]);
+        }
+    }
+    for (int j = 0; j < cnt; ++j) {
+        float a = acc[j];
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+        if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * cb4_scale);
+    }
+}
+
+// Batched Shared SwiGLU + RHT256: grid=(2, B), block=32
+__global__ void shared_swiglu_rht256_i8_batch_kernel(
+    const half* __restrict__ sh_g, const half* __restrict__ sh_u, const float* __restrict__ signs,
+    int2* __restrict__ out_i8, float* __restrict__ out_sc) {
+    int blk = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    int off = b * Q4_MOE_I + blk * 256 + lane * 8;
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float g = __half2float(sh_g[off + j]);
+        float u = __half2float(sh_u[off + j]);
+        v[j] = (g / (1.0f + __expf(-g))) * u * signs[lane * 8 + j];
+    }
+    fwht256_warp(v, lane);
+    quantize_block256_i8(v, lane, blk, out_i8 + (size_t)b * 64, out_sc + b * 2);
+}
+
+// Batched MoE Combine: grid=(Q4_H/256, B), block=256
+__global__ void moe_combine_batch_kernel(
+    const half* __restrict__ exp_out, const float* __restrict__ topk_w,
+    const half* __restrict__ sh_out, const float* __restrict__ sh_gl, half* __restrict__ out_y) {
+    int i = blockIdx.x * 256 + threadIdx.x, b = blockIdx.y;
+    if (i >= Q4_H) return;
+    float acc = 0.0f;
+    for (int k = 0; k < Q4_TOPK; ++k)
+        acc = fmaf(topk_w[b * Q4_TOPK + k], __half2float(exp_out[((size_t)b * Q4_TOPK + k) * Q4_H + i]), acc);
+    float sg = 1.0f / (1.0f + __expf(-sh_gl[b]));
+    out_y[(size_t)b * Q4_H + i] = __float2half(fmaf(sg, __half2float(sh_out[(size_t)b * Q4_H + i]), acc));
+}

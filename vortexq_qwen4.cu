@@ -1025,6 +1025,8 @@ __global__ void argmax_kernel(const float* __restrict__ logits, int V, int* __re
     }
 }
 
+#include "vortexq_prefill.cuh"
+
 // ============================================================================
 // GPU Weight Structures
 // ============================================================================
@@ -1102,6 +1104,14 @@ static void launch_vq4(
     const int4* x4, const float* xsc, half* out, cudaStream_t s) {
     vq4_dp4a_gemv_kernel<half><<<(w.rows + 15) / 16, 256, 0, s>>>(
         w.rows, w.cols, w.s0, w.s1, (const uint32_t*)w.i0, (const uint32_t*)w.i1,
+        cb4_i1, cb4_sc, x4, xsc, out);
+}
+
+static void launch_vq4_batch(
+    int B, const QuantMatrix& w, const int* cb4_i1, float cb4_sc,
+    const int4* x4, const float* xsc, half* out, cudaStream_t s) {
+    vq4_dp4a_batch_kernel<<<(w.rows + 7) / 8, 256, 0, s>>>(
+        B, w.rows, w.cols, w.s0, w.s1, (const uint32_t*)w.i0, (const uint32_t*)w.i1,
         cb4_i1, cb4_sc, x4, xsc, out);
 }
 
@@ -1338,6 +1348,53 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_logits, V * 4));
     CUDA_CHECK(cudaMalloc(&d_token_id, 4));
     CUDA_CHECK(cudaMalloc(&d_pos, 4));
+
+    // Batched prefill scratch buffers (PF_MAX_B = 16, ~6 MB total VRAM!)
+    half *pf_hc, *pf_hn, *pf_hc_down, *pf_hc_up, *pf_x, *pf_y;
+    half *pf_qkv_raw, *pf_qkv, *pf_z, *pf_la_o, *pf_sa_qg, *pf_sa_k, *pf_sa_v, *pf_sa_o;
+    half *pf_exp_gu, *pf_exp_out, *pf_sh_g, *pf_sh_u, *pf_sh_o, *pf_ple_emb;
+    int2 *pf_x_i8, *pf_exp_mid_i8;
+    float *pf_x_sc, *pf_exp_mid_sc, *pf_inj, *pf_ab_a, *pf_ab_b, *pf_router, *pf_topk_w, *pf_sh_gl;
+    int *pf_topk_ids, *pf_u_exp, *pf_u_off, *pf_u_cnt, *pf_g_bs, *pf_n_unique, *pf_pos_arr;
+    CUDA_CHECK(cudaMalloc(&pf_hc, (size_t)PF_MAX_B * Q4_HCH * 2));
+    CUDA_CHECK(cudaMalloc(&pf_hn, (size_t)PF_MAX_B * Q4_HCH * 2));
+    CUDA_CHECK(cudaMalloc(&pf_hc_down, (size_t)PF_MAX_B * Q4_HC_LR * 2));
+    CUDA_CHECK(cudaMalloc(&pf_hc_up, (size_t)PF_MAX_B * Q4_HCH * 2));
+    CUDA_CHECK(cudaMalloc(&pf_x, (size_t)PF_MAX_B * Q4_H * 2));
+    CUDA_CHECK(cudaMalloc(&pf_y, (size_t)PF_MAX_B * Q4_H * 2));
+    CUDA_CHECK(cudaMalloc(&pf_qkv_raw, (size_t)PF_MAX_B * Q4_LA_QKV * 2));
+    CUDA_CHECK(cudaMalloc(&pf_qkv, (size_t)PF_MAX_B * Q4_LA_QKV * 2));
+    CUDA_CHECK(cudaMalloc(&pf_z, (size_t)PF_MAX_B * Q4_LA_V * 2));
+    CUDA_CHECK(cudaMalloc(&pf_la_o, (size_t)PF_MAX_B * Q4_LA_V * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sa_qg, (size_t)PF_MAX_B * Q4_SA_NH * 512 * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sa_k, (size_t)PF_MAX_B * Q4_SA_NKV * 256 * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sa_v, (size_t)PF_MAX_B * Q4_SA_NKV * 256 * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sa_o, (size_t)PF_MAX_B * Q4_SA_NH * 256 * 2));
+    CUDA_CHECK(cudaMalloc(&pf_exp_gu, (size_t)PF_MAX_B * Q4_TOPK * 2 * Q4_MOE_I * 2));
+    CUDA_CHECK(cudaMalloc(&pf_exp_out, (size_t)PF_MAX_B * Q4_TOPK * Q4_H * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sh_g, (size_t)PF_MAX_B * Q4_MOE_I * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sh_u, (size_t)PF_MAX_B * Q4_MOE_I * 2));
+    CUDA_CHECK(cudaMalloc(&pf_sh_o, (size_t)PF_MAX_B * Q4_H * 2));
+    CUDA_CHECK(cudaMalloc(&pf_ple_emb, (size_t)PF_MAX_B * Q4_H * 2));
+    CUDA_CHECK(cudaMalloc(&pf_x_i8, (size_t)PF_MAX_B * Q4_HCH));
+    CUDA_CHECK(cudaMalloc(&pf_x_sc, (size_t)PF_MAX_B * (Q4_HCH / 256) * 4));
+    CUDA_CHECK(cudaMalloc(&pf_exp_mid_i8, (size_t)PF_MAX_B * Q4_TOPK * Q4_MOE_I));
+    CUDA_CHECK(cudaMalloc(&pf_exp_mid_sc, (size_t)PF_MAX_B * Q4_TOPK * (Q4_MOE_I / 256) * 4));
+    CUDA_CHECK(cudaMalloc(&pf_inj, (size_t)PF_MAX_B * Q4_HC * 4));
+    CUDA_CHECK(cudaMalloc(&pf_ab_a, (size_t)PF_MAX_B * 32 * 4));
+    CUDA_CHECK(cudaMalloc(&pf_ab_b, (size_t)PF_MAX_B * 32 * 4));
+    CUDA_CHECK(cudaMalloc(&pf_router, (size_t)PF_MAX_B * Q4_E * 4));
+    CUDA_CHECK(cudaMalloc(&pf_topk_w, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_sh_gl, (size_t)PF_MAX_B * 4));
+    CUDA_CHECK(cudaMalloc(&pf_topk_ids, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_u_exp, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_u_off, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_u_cnt, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_g_bs, (size_t)PF_MAX_B * Q4_TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&pf_n_unique, 4));
+    CUDA_CHECK(cudaMalloc(&pf_pos_arr, (size_t)PF_MAX_B * 4));
+    half* h_ple_batch = nullptr;
+    CUDA_CHECK(cudaMallocHost(&h_ple_batch, (size_t)PF_MAX_B * Q4_H * sizeof(half)));
 
     cudaStream_t stream; CUDA_CHECK(cudaStreamCreate(&stream));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1576,6 +1633,158 @@ int main(int argc, char** argv) {
         hist[0] = eos; hist[1] = eos; hist[2] = eos;
     };
 
+    auto run_prefill_chunk = [&](const std::vector<int>& r_ids, const std::vector<int>& r_vmap,
+                                 const half* req_vis, int start_pos, int B) {
+        int h_pos[PF_MAX_B];
+        for (int b = 0; b < B; ++b) {
+            int tid = r_ids[start_pos + b], vidx = r_vmap[start_pos + b];
+            h_pos[b] = start_pos + b;
+            // Fill host PLE n-gram row into h_ple_batch + b * Q4_H
+            if (hist[0] == eos) { hist[2] = eos; hist[1] = eos; }
+            else { hist[2] = hist[1]; hist[1] = hist[0]; }
+            hist[0] = (int64_t)tid;
+            half* dst_all = h_ple_batch + (size_t)b * Q4_H;
+            for (int ng = 2; ng <= 3; ++ng) {
+                int64_t mixed = hist[0] * ple_mult[0];
+                for (int p = 1; p < ng; ++p) mixed ^= (hist[p] * ple_mult[p]);
+                int base_h = (ng - 2) * 8;
+                for (int h = 0; h < 8; ++h) {
+                    int64_t vs = ple_vs[base_h + h];
+                    int64_t rem = mixed % vs;
+                    if (rem < 0) rem += vs;
+                    const uint8_t* rp = ng_rows + (size_t)(rem + ple_vo[base_h + h]) * 68;
+                    half sc_h; memcpy(&sc_h, rp + 64, 2);
+                    float sc = __half2float(sc_h);
+                    half* dst = dst_all + (base_h + h) * 128;
+                    for (int j = 0; j < 64; ++j) {
+                        uint8_t byte = rp[j];
+                        dst[2 * j] = __float2half(((float)(byte & 0xF) - 7.5f) * sc);
+                        dst[2 * j + 1] = __float2half(((float)(byte >> 4) - 7.5f) * sc);
+                    }
+                }
+            }
+            // Embed or vision inject into pf_hc + b * Q4_HCH
+            if (vidx >= 0) {
+                vision_embed_hc4_kernel<<<Q4_H / 256, 256, 0, stream>>>(
+                    req_vis + (size_t)vidx * Q4_H, pf_hc + (size_t)b * Q4_HCH);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
+                embed_vq2_hc4_kernel<<<Q4_H / 256, 32, 0, stream>>>(
+                    d_token_id, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, pf_hc + (size_t)b * Q4_HCH);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(pf_pos_arr, h_pos, (size_t)B * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(pf_ple_emb, h_ple_batch, (size_t)B * Q4_H * 2, cudaMemcpyHostToDevice, stream));
+
+        auto run_hc_mix_b = [&](const HCWeights& hc) {
+            qwen4_group_rmsnorm_batch_kernel<<<dim3(Q4_HC, B), 256, 0, stream>>>(pf_hc, hc.norm, Q4_H, hdr.rms_norm_eps, pf_hn);
+            rht256_i8_batch_kernel<<<dim3(Q4_HCH / 256, B), 32, 0, stream>>>(pf_hn, Q4_HCH, d_signs, pf_x_i8, pf_x_sc);
+            launch_vq4_batch(B, hc.down, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_hc_down, stream);
+            hc_silu_div4_rht256_i8_batch_kernel<<<dim3(1, B), 32, 0, stream>>>(pf_hc_down, d_signs, pf_x_i8, pf_x_sc);
+            launch_vq4_batch(B, hc.up, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_hc_up, stream);
+            hc_mix_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hn, pf_hc_up, pf_x);
+            hc_inject_weights_batch_kernel<<<dim3(Q4_HC, B), 256, 0, stream>>>(pf_hn, hc.inj, pf_inj);
+        };
+
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            const auto& lw = layers[l];
+            if (l == 1) {
+                for (int b = 0; b < B; ++b) {
+                    rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(pf_ple_emb + (size_t)b * Q4_H, d_signs, d_x_i8, d_x_sc);
+                    launch_vq4(ple_kp, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_ple_k, stream);
+                    launch_vq4(ple_vp, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_ple_v, stream);
+                    qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(d_ple_k, ple_nk, Q4_H, hdr.rms_norm_eps, d_ple_kn);
+                    qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(pf_hc + (size_t)b * Q4_HCH, ple_nq, Q4_H, hdr.rms_norm_eps, d_ple_qn);
+                    ple_gate_kernel<<<Q4_HC, 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, d_ple_gv);
+                    qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(d_ple_gv, ple_nc, Q4_H, hdr.rms_norm_eps, d_ple_gvn);
+                    ple_dilated_conv_add_kernel<<<Q4_HCH / 256, 256, 0, stream>>>(
+                        pf_hc + (size_t)b * Q4_HCH, d_ple_gv, d_ple_gvn, ple_cw, ple_conv_st);
+                }
+            }
+
+            // Batched Attention HC + Attention projections
+            run_hc_mix_b(lw.ahc);
+            rht256_i8_batch_kernel<<<dim3(Q4_H / 256, B), 32, 0, stream>>>(pf_x, Q4_H, d_signs, pf_x_i8, pf_x_sc);
+            if (!lw.is_full_attn) {
+                launch_vq4_batch(B, lw.la_qkv, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_qkv_raw, stream);
+                launch_vq4_batch(B, lw.la_z, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_z, stream);
+                fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_a, pf_x, pf_ab_a);
+                fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_b, pf_x, pf_ab_b);
+                for (int b = 0; b < B; ++b) {
+                    la_conv1d_silu_kernel<<<Q4_LA_QKV / 256, 256, 0, stream>>>(
+                        pf_qkv_raw + (size_t)b * Q4_LA_QKV, lw.la_conv1d, la_conv_st[l], pf_qkv + (size_t)b * Q4_LA_QKV);
+                    gated_delta_rule_kernel<<<Q4_LA_VH, 128, 0, stream>>>(
+                        pf_qkv + (size_t)b * Q4_LA_QKV, pf_z + (size_t)b * Q4_LA_V,
+                        pf_ab_a + (size_t)b * 32, pf_ab_b + (size_t)b * 32,
+                        lw.la_A_log, lw.la_dt_bias, lw.la_norm, hdr.rms_norm_eps, la_state[l], pf_la_o + (size_t)b * Q4_LA_V);
+                }
+                rht256_i8_batch_kernel<<<dim3(Q4_LA_V / 256, B), 32, 0, stream>>>(pf_la_o, Q4_LA_V, d_signs, pf_x_i8, pf_x_sc);
+                launch_vq4_batch(B, lw.la_out, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_y, stream);
+            } else {
+                launch_vq4_batch(B, lw.sa_wq, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sa_qg, stream);
+                launch_vq4_batch(B, lw.sa_wk, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sa_k, stream);
+                launch_vq4_batch(B, lw.sa_wv, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sa_v, stream);
+                for (int b = 0; b < B; ++b) {
+                    half* kb = pf_sa_k + (size_t)b * Q4_SA_NKV * 256;
+                    half* vb = pf_sa_v + (size_t)b * Q4_SA_NKV * 256;
+                    split_q_gate_kernel<<<Q4_SA_NH, 256, 0, stream>>>(pf_sa_qg + (size_t)b * Q4_SA_NH * 512, d_sa_q, d_sa_g);
+                    qwen4_head_rmsnorm_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_q, lw.sa_q_norm, 256, hdr.rms_norm_eps);
+                    qwen4_head_rmsnorm_kernel<<<Q4_SA_NKV, 256, 0, stream>>>(kb, lw.sa_k_norm, 256, hdr.rms_norm_eps);
+                    qwen4_rope_kv_store_i4_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
+                        d_sa_q, kb, vb, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], pf_pos_arr + b, hdr.rope_theta);
+                    qwen4_full_attn_i4_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
+                        d_sa_q, d_sa_g, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], pf_pos_arr + b, pf_sa_o + (size_t)b * Q4_SA_NH * 256);
+                }
+                rht256_i8_batch_kernel<<<dim3((Q4_SA_NH * 256) / 256, B), 32, 0, stream>>>(pf_sa_o, Q4_SA_NH * 256, d_signs, pf_x_i8, pf_x_sc);
+                launch_vq4_batch(B, lw.sa_wo, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_y, stream);
+            }
+            hc_inject_add_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hc, pf_y, pf_inj);
+
+            // Batched MLP HC + Grouped-Expert MoE + Batched Shared Expert
+            run_hc_mix_b(lw.mhc);
+            fp16_gemm_batch_kernel<<<Q4_E / 8, 256, 0, stream>>>(B, Q4_E, Q4_H, lw.moe_gate, pf_x, pf_router);
+            moe_topk8_router_batch_kernel<<<B, 256, 0, stream>>>(pf_router, pf_topk_ids, pf_topk_w);
+            moe_group_experts_kernel<<<1, 1, 0, stream>>>(B, pf_topk_ids, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs, pf_n_unique);
+            fp16_gemm_batch_kernel<<<1, 256, 0, stream>>>(B, 1, Q4_H, lw.moe_sh_gate, pf_x, pf_sh_gl);
+
+            rht256_i8_batch_kernel<<<dim3(Q4_H / 256, B), 32, 0, stream>>>(pf_x, Q4_H, d_signs, pf_x_i8, pf_x_sc);
+            launch_vq4_batch(B, lw.moe_sh_g, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sh_g, stream);
+            launch_vq4_batch(B, lw.moe_sh_u, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sh_u, stream);
+
+            dim3 gg_gu((2 * Q4_MOE_I + 7) / 8, B * Q4_TOPK);
+            dim3 gg_dn((Q4_H + 7) / 8, B * Q4_TOPK);
+            if (lw.moe_gu.qtype == TYPE_VQ15) {
+                moe_vq15_dp4a_grouped_kernel<<<gg_gu, 256, 0, stream>>>(
+                    2 * Q4_MOE_I, Q4_H, false, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_gu.s0, (const uint32_t*)lw.moe_gu.i0, (const uint16_t*)lw.moe_gu.i1,
+                    d_cb8_i2, cb8_scale, (const int4*)pf_x_i8, pf_x_sc, pf_exp_gu);
+            } else {
+                moe_vq2_dp4a_grouped_kernel<<<gg_gu, 256, 0, stream>>>(
+                    2 * Q4_MOE_I, Q4_H, false, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_gu.s0, (const uint32_t*)lw.moe_gu.i0, d_cb4_i1, cb4_scale,
+                    (const int4*)pf_x_i8, pf_x_sc, pf_exp_gu);
+            }
+            moe_swiglu_rht256_i8_kernel<<<dim3(2, B * Q4_TOPK), 32, 0, stream>>>(
+                pf_exp_gu, d_signs, pf_exp_mid_i8, pf_exp_mid_sc);
+            if (lw.moe_dn.qtype == TYPE_VQ15) {
+                moe_vq15_dp4a_grouped_kernel<<<gg_dn, 256, 0, stream>>>(
+                    Q4_H, Q4_MOE_I, true, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_dn.s0, (const uint32_t*)lw.moe_dn.i0, (const uint16_t*)lw.moe_dn.i1,
+                    d_cb8_i2, cb8_scale, (const int4*)pf_exp_mid_i8, pf_exp_mid_sc, pf_exp_out);
+            } else {
+                moe_vq2_dp4a_grouped_kernel<<<gg_dn, 256, 0, stream>>>(
+                    Q4_H, Q4_MOE_I, true, pf_n_unique, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs,
+                    lw.moe_dn.s0, (const uint32_t*)lw.moe_dn.i0, d_cb4_i1, cb4_scale,
+                    (const int4*)pf_exp_mid_i8, pf_exp_mid_sc, pf_exp_out);
+            }
+
+            shared_swiglu_rht256_i8_batch_kernel<<<dim3(2, B), 32, 0, stream>>>(pf_sh_g, pf_sh_u, d_signs, pf_x_i8, pf_x_sc);
+            launch_vq4_batch(B, lw.moe_sh_d, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_sh_o, stream);
+            moe_combine_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_exp_out, pf_topk_w, pf_sh_o, pf_sh_gl, pf_y);
+            hc_inject_add_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hc, pf_y, pf_inj);
+        }
+    };
+
     auto run_request = [&](const std::string& req_prompt, const std::string& req_img, int req_max_tok, bool stream_hex) {
         reset_states();
         half* req_vis = nullptr;
@@ -1602,18 +1811,21 @@ int main(int argc, char** argv) {
         }
 
         auto t_pf0 = std::chrono::steady_clock::now();
+        int n_pf = std::min((int)r_ids.size(), max_ctx);
         int pos = 0;
-        for (size_t i = 0; i < r_ids.size() && pos < max_ctx; ++i) {
-            int tid = r_ids[i], vidx = r_vmap[i];
+        // Batched prefill (chunks of up to PF_MAX_B=16) for all tokens except the final one
+        while (pos + 1 < n_pf) {
+            int chunk = std::min(PF_MAX_B, (n_pf - 1) - pos);
+            run_prefill_chunk(r_ids, r_vmap, req_vis, pos, chunk);
+            pos += chunk;
+        }
+        // Final prompt token via CUDA Graph exec_dec to produce first generated token
+        if (pos < n_pf) {
+            int tid = r_ids[pos];
             upload_ple_for_token(tid);
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-            if (vidx >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(d_cur_vis_emb, req_vis + (size_t)vidx * Q4_H, Q4_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaGraphLaunch(exec_pf_vis, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaGraphLaunch((i + 1 == r_ids.size()) ? exec_dec : exec_pf, stream));
-            }
+            CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
             pos++;
         }
         int next_tok = 0;

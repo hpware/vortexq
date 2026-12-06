@@ -102,44 +102,55 @@ __global__ void vis_layernorm_kernel(
     for (int i = tid; i < D; i += 256) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
 }
 
-// Per-row INT8 linear GEMM: Y[N, M] = X[N, K] @ W_i8[M, K]^T + bias[M]
-// Grid: ((M + 7) / 8, N), Block: 256 (8 warps = 8 output cols per CTA)
+// Tiled Per-row INT8 linear GEMM: Y[N, M] = X[N, K] @ W_i8[M, K]^T + bias[M]
+// Each warp loads W_i8 ONCE and accumulates 8 rows of X in registers (8x less weight bandwidth!)
+// Grid: ((M + 7) / 8, (N + 7) / 8), Block: 256 (8 warps = 8 output cols per CTA)
 __global__ void vis_linear_i8_kernel(
     const float* __restrict__ X,
     const int8_t* __restrict__ Wq, const half* __restrict__ Ws, const float* __restrict__ bias,
     int N, int M, int K,
     float* __restrict__ Y,
     bool gelu_tanh, bool gelu_exact, bool add_residual) {
-    int row = blockIdx.y;
+    int row0 = blockIdx.y * 8;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int col = blockIdx.x * 8 + warp;
-    if (row >= N || col >= M) return;
+    if (row0 >= N || col >= M) return;
 
-    const float* xr = X + (size_t)row * K;
+    int nrows = min(8, N - row0);
     const int8_t* wr = Wq + (size_t)col * K;
-    float acc = 0.0f;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int k4 = K >> 2;
-    const float4* x4 = (const float4*)xr;
     const char4* w4 = (const char4*)wr;
     for (int i = lane; i < k4; i += 32) {
-        float4 xv = __ldg(x4 + i);
         char4 wv = __ldg(w4 + i);
-        acc = fmaf(xv.x, (float)wv.x, acc);
-        acc = fmaf(xv.y, (float)wv.y, acc);
-        acc = fmaf(xv.z, (float)wv.z, acc);
-        acc = fmaf(xv.w, (float)wv.w, acc);
-    }
-    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
-    if (lane == 0) {
-        float v = acc * __half2float(Ws[col]) + (bias ? bias[col] : 0.0f);
-        if (gelu_tanh) {
-            float c = 0.7978845608f * (v + 0.044715f * v * v * v);
-            v = 0.5f * v * (1.0f + tanhf(c));
-        } else if (gelu_exact) {
-            v = 0.5f * v * (1.0f + erff(v * 0.7071067812f));
+        float wx = (float)wv.x, wy = (float)wv.y, wz = (float)wv.z, ww = (float)wv.w;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nrows) {
+                float4 xv = __ldg((const float4*)(X + (size_t)(row0 + r) * K) + i);
+                acc[r] = fmaf(xv.x, wx, fmaf(xv.y, wy, fmaf(xv.z, wz, fmaf(xv.w, ww, acc[r]))));
+            }
         }
-        if (add_residual) Y[(size_t)row * M + col] += v;
-        else Y[(size_t)row * M + col] = v;
+    }
+    float sc = __half2float(Ws[col]);
+    float bv = bias ? bias[col] : 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < nrows) {
+            float a = acc[r];
+            for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
+            if (lane == 0) {
+                float v = a * sc + bv;
+                if (gelu_tanh) {
+                    float c = 0.7978845608f * (v + 0.044715f * v * v * v);
+                    v = 0.5f * v * (1.0f + tanhf(c));
+                } else if (gelu_exact) {
+                    v = 0.5f * v * (1.0f + erff(v * 0.7071067812f));
+                }
+                if (add_residual) Y[(size_t)(row0 + r) * M + col] += v;
+                else Y[(size_t)(row0 + r) * M + col] = v;
+            }
+        }
     }
 }
 
@@ -478,30 +489,32 @@ struct VortexQVision {
         float attn_scale = 1.0f / std::sqrt((float)Dh);
         int rope_tot = N * NH * (Dh / 2);
 
-        // 27 ViT blocks
+        // 27 ViT blocks (8-row tiled GEMM -> 8x less weight traffic!)
+        int nb_N = (N + 7) / 8;
         for (uint32_t b = 0; b < hdr.depth; ++b) {
             const auto& bk = blocks[b];
             vis_layernorm_kernel<<<N, 256, 0, stream>>>(d_h, bk.n1_w, bk.n1_b, N, D, 1e-6f, d_n);
-            vis_linear_i8_kernel<<<dim3((3 * D + 7) / 8, N), 256, 0, stream>>>(
+            vis_linear_i8_kernel<<<dim3((3 * D + 7) / 8, nb_N), 256, 0, stream>>>(
                 d_n, bk.qkv_w.q, bk.qkv_w.s, bk.qkv_b, N, 3 * D, D, d_qkv, false, false, false);
             vis_rope_qkv_kernel<<<(rope_tot + 255) / 256, 256, 0, stream>>>(d_qkv, d_cos, d_sin, N, NH, Dh);
             vis_bidir_attn_kernel<<<dim3(N, NH), 128, 0, stream>>>(d_qkv, N, NH, Dh, attn_scale, d_ao);
-            vis_linear_i8_kernel<<<dim3((D + 7) / 8, N), 256, 0, stream>>>(
+            vis_linear_i8_kernel<<<dim3((D + 7) / 8, nb_N), 256, 0, stream>>>(
                 d_ao, bk.proj_w.q, bk.proj_w.s, bk.proj_b, N, D, D, d_h, false, false, true);
 
             vis_layernorm_kernel<<<N, 256, 0, stream>>>(d_h, bk.n2_w, bk.n2_b, N, D, 1e-6f, d_n);
-            vis_linear_i8_kernel<<<dim3((I + 7) / 8, N), 256, 0, stream>>>(
+            vis_linear_i8_kernel<<<dim3((I + 7) / 8, nb_N), 256, 0, stream>>>(
                 d_n, bk.fc1_w.q, bk.fc1_w.s, bk.fc1_b, N, I, D, d_mlp, true, false, false);
-            vis_linear_i8_kernel<<<dim3((D + 7) / 8, N), 256, 0, stream>>>(
+            vis_linear_i8_kernel<<<dim3((D + 7) / 8, nb_N), 256, 0, stream>>>(
                 d_mlp, bk.fc2_w.q, bk.fc2_w.s, bk.fc2_b, N, D, I, d_h, false, false, true);
         }
 
         // Merger: LayerNorm(1152) -> reshape [N/4, 4608] -> fc1(4608->4608) + GELU -> fc2(4608->2048)
         vis_layernorm_kernel<<<N, 256, 0, stream>>>(d_h, d_m_nw, d_m_nb, N, D, 1e-6f, d_n);
         int Dm = D * 4;  // 4608
-        vis_linear_i8_kernel<<<dim3((Dm + 7) / 8, N_merged), 256, 0, stream>>>(
+        int nb_M = (N_merged + 7) / 8;
+        vis_linear_i8_kernel<<<dim3((Dm + 7) / 8, nb_M), 256, 0, stream>>>(
             d_n, m_fc1_w.q, m_fc1_w.s, d_m_fc1_b, N_merged, Dm, Dm, d_m1, false, true, false);
-        vis_linear_i8_kernel<<<dim3((hdr.out_hidden + 7) / 8, N_merged), 256, 0, stream>>>(
+        vis_linear_i8_kernel<<<dim3((hdr.out_hidden + 7) / 8, nb_M), 256, 0, stream>>>(
             d_m1, m_fc2_w.q, m_fc2_w.s, d_m_fc2_b, N_merged, (int)hdr.out_hidden, Dm, d_m2, false, false, false);
 
         half* d_out = nullptr;
