@@ -24,7 +24,7 @@ vortexq_qwen4_metal: vortexq_qwen4_metal.mm
 	$(CLANGXX) $(MACOS_FLAGS) $< -o $@
 
 vortexq_qwen4.metallib: vortexq_qwen4.metal
-	xcrun -sdk macosx metal -O2 -ffast-math -c $< -o vortexq_qwen4.air
+	xcrun -sdk macosx metal -O3 -ffast-math -c $< -o vortexq_qwen4.air
 	xcrun -sdk macosx metallib vortexq_qwen4.air -o $@
 	rm -f vortexq_qwen4.air
 
