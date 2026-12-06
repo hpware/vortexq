@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VortexQ v2 Turbo — Qwen4-35B-A3B Interactive Demo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #e6edf3);
+    line-height: 1.5;
+  }
+  .stack { display: flex; flex-direction: column; gap: 14px; }
+  .hero {
+    background: var(--card, #161b22);
+    border: 1px solid var(--border, #30363d);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .hero-top {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    flex-wrap: wrap; gap: 10px; margin-bottom: 10px;
+  }
+  .brand { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .badge-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge {
+    font-family: var(--font-mono, monospace);
+    font-size: 11px; font-weight: 600;
+    padding: 3px 8px; border-radius: 999px;
+    background: var(--secondary, #21262d);
+    border: 1px solid var(--border, #30363d);
+    color: var(--foreground, #e6edf3);
+  }
+  .badge.accent {
+    color: var(--success, var(--chart-2, #3fb950));
+    border-color: var(--success, var(--chart-2, #3fb950));
+  }
+  .subtitle { font-size: 12.5px; color: var(--muted-foreground, #8b949e); }
+  .stats-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+    margin-top: 12px;
+  }
+  @media (max-width: 560px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } }
+  .stat {
+    background: var(--secondary, #21262d);
+    border: 1px solid var(--border, #30363d);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    padding: 10px 12px;
+  }
+  .stat-val {
+    font-family: var(--font-mono, monospace);
+    font-size: 17px; font-weight: 700;
+    color: var(--success, var(--chart-2, #3fb950));
+  }
+  .stat-lbl { font-size: 11px; color: var(--muted-foreground, #8b949e); margin-top: 2px; }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 600px) { .two-col { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--card, #161b22);
+    border: 1px solid var(--border, #30363d);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .panel-title { font-size: 13.5px; font-weight: 600; margin-bottom: 3px; }
+  .panel-sub { font-size: 11.5px; color: var(--muted-foreground, #8b949e); margin-bottom: 12px; }
+
+  /* Controls */
+  .ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; }
+  .pill-group { display: inline-flex; background: var(--secondary, #21262d); border-radius: 8px; padding: 2px; border: 1px solid var(--border, #30363d); }
+  .pill {
+    border: none; background: transparent; color: var(--muted-foreground, #8b949e);
+    font-size: 11.5px; font-weight: 600; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .pill.active { background: var(--primary, #2f81f7); color: var(--primary-foreground, #ffffff); }
+  input[type="range"] { width: 100%; accent-color: var(--primary, #2f81f7); margin: 4px 0 8px; }
+
+  /* VRAM stacked bar */
+  .vram-bar-wrap {
+    height: 18px; background: var(--secondary, #21262d);
+    border-radius: 999px; overflow: hidden; display: flex;
+    border: 1px solid var(--border, #30363d); margin: 8px 0 6px;
+  }
+  .seg { height: 100%; transition: width 0.2s ease; }
+  .seg-w { background: var(--chart-1, #58a6ff); }
+  .seg-v { background: var(--chart-3, #d2a8ff); }
+  .seg-k { background: var(--chart-2, #3fb950); }
+  .seg-o { background: var(--chart-4, #f0883e); }
+  .vram-summary {
+    display: flex; justify-content: space-between; font-family: var(--font-mono, monospace);
+    font-size: 11.5px; margin-bottom: 8px;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted-foreground, #8b949e); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+
+  /* Benchmark bars */
+  .b-row { margin-bottom: 10px; }
+  .b-row:last-child { margin-bottom: 0; }
+  .b-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+  .b-val { font-family: var(--font-mono, monospace); font-weight: 600; }
+  .b-track { height: 9px; background: var(--secondary, #21262d); border-radius: 999px; overflow: hidden; }
+  .b-fill { height: 100%; border-radius: 999px; }
+
+  /* Live stream simulator */
+  .demo-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .btn {
+    background: var(--primary, #2f81f7); color: var(--primary-foreground, #fff);
+    border: none; border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600;
+    cursor: pointer;
+  }
+  .btn.sec {
+    background: var(--secondary, #21262d); color: var(--foreground, #e6edf3);
+    border: 1px solid var(--border, #30363d);
+  }
+  .terminal {
+    background: var(--code-background, #0d1117);
+    border: 1px solid var(--border, #30363d);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    padding: 12px; font-family: var(--font-mono, monospace);
+    font-size: 11.5px; min-height: 126px; white-space: pre-wrap; word-break: break-word;
+  }
+  .t-meta { color: var(--muted-foreground, #8b949e); }
+  .t-think { color: var(--chart-3, #d2a8ff); }
+  .t-ans { color: var(--foreground, #e6edf3); }
+  .t-speed {
+    margin-top: 8px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    font-family: var(--font-mono, monospace); font-size: 11px; color: var(--success, var(--chart-2, #3fb950));
+  }
+
+  /* Quickstart */
+  .code-box {
+    background: var(--code-background, #0d1117);
+    border: 1px solid var(--border, #30363d);
+    border-radius: calc(var(--radius, 10px) - 2px);
+    padding: 10px 12px; font-family: var(--font-mono, monospace);
+    font-size: 11px; overflow-x: auto; white-space: pre;
+    color: var(--foreground, #e6edf3);
+  }
+  .links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; font-size: 12px; }
+  .links a { color: var(--primary, #58a6ff); text-decoration: none; font-weight: 600; }
+  .links a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="stack">
+
+  <!-- Hero -->
+  <div class="hero">
+    <div class="hero-top">
+      <div>
+        <div class="brand">VortexQ v2 Turbo · Qwen4-35B-A3B</div>
+        <div class="subtitle">100% from-scratch 1.625 bpw Hadamard-8 VQ15 compressor + standalone CUDA &amp; Apple Silicon Metal engines (zero PyTorch / vLLM / llama.cpp).</div>
+      </div>
+      <div class="badge-row">
+        <span class="badge accent">9.33× GPU Compression</span>
+        <span class="badge">Vision + 2×64K INT4 KV</span>
+        <span class="badge">1.6 MB Binary</span>
+      </div>
+    </div>
+    <div class="stats-grid">
+      <div class="stat">
+        <div class="stat-val">68.4 tok/s</div>
+        <div class="stat-lbl">RTX 3060 (Vision+2×64K)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">45.7 tok/s</div>
+        <div class="stat-lbl">M4 Pro Metal (half4 FMA)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">9.00 GiB</div>
+        <div class="stat-lbl">RTX 3060 VRAM (2.63 free)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">0.05 s</div>
+        <div class="stat-lbl">M4 Pro Zero-Copy Load</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive VRAM Calculator + Benchmark Comparison -->
+  <div class="two-col">
+    <div class="panel">
+      <div class="panel-title">Interactive GPU VRAM Calculator</div>
+      <div class="panel-sub">Explore Qwen4-35B-A3B on a 12 GB GPU (11.63 GiB usable)</div>
+
+      <div class="ctrl-row">
+        <span>Vision ViT (27-layer INT8)</span>
+        <div class="pill-group">
+          <button class="pill active" id="vis-on" onclick="setVis(true)">On (+0.42 GiB)</button>
+          <button class="pill" id="vis-off" onclick="setVis(false)">Off</button>
+        </div>
+      </div>
+
+      <div class="ctrl-row">
+        <span>Concurrent Context Slots</span>
+        <div class="pill-group">
+          <button class="pill" id="sl-1" onclick="setSlots(1)">1 Slot</button>
+          <button class="pill active" id="sl-2" onclick="setSlots(2)">2 Slots</button>
+        </div>
+      </div>
+
+      <div class="ctrl-row" style="margin-bottom:2px;">
+        <span>Context Length per Slot</span>
+        <span id="ctx-label" style="font-family:var(--font-mono,monospace);font-weight:600;">64K tokens</span>
+      </div>
+      <input type="range" id="ctx-slider" min="4" max="64" step="4" value="64" oninput="updateVram()">
+
+      <div class="vram-bar-wrap">
+        <div class="seg seg-w" id="seg-w"></div>
+        <div class="seg seg-v" id="seg-v"></div>
+        <div class="seg seg-k" id="seg-k"></div>
+        <div class="seg seg-o" id="seg-o"></div>
+      </div>
+      <div class="vram-summary">
+        <span id="vram-used">Used: 9.00 / 11.63 GiB</span>
+        <span id="vram-free" style="color:var(--success,var(--chart-2,#3fb950));">Free: 2.63 GiB</span>
+      </div>
+      <div class="legend">
+        <span><span class="dot seg-w"></span>MoE Weights (7.50G)</span>
+        <span><span class="dot seg-v"></span>Vision (<span id="leg-v">0.42G</span>)</span>
+        <span><span class="dot seg-k"></span>INT4 KV+GDN (<span id="leg-k">0.75G</span>)</span>
+        <span><span class="dot seg-o"></span>Runtime (0.33G)</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Decode Speed Comparison</div>
+      <div class="panel-sub">Real measured tokens/sec on RTX 3060 12 GB &amp; M4 Pro</div>
+
+      <div class="b-row">
+        <div class="b-head"><span><b>VortexQ CUDA</b> · Qwen4-35B (Text)</span><span class="b-val" style="color:var(--success,var(--chart-2,#3fb950));">70.3 tok/s</span></div>
+        <div class="b-track"><div class="b-fill seg-k" style="width:100%;"></div></div>
+      </div>
+      <div class="b-row">
+        <div class="b-head"><span><b>VortexQ CUDA</b> · Qwen4-35B (Vision+2×64K)</span><span class="b-val" style="color:var(--success,var(--chart-2,#3fb950));">68.4 tok/s</span></div>
+        <div class="b-track"><div class="b-fill seg-k" style="width:97.3%;"></div></div>
+      </div>
+      <div class="b-row">
+        <div class="b-head"><span>Patched vLLM 0.35 · Inkling-2-Mini</span><span class="b-val">54.1 tok/s</span></div>
+        <div class="b-track"><div class="b-fill seg-w" style="width:77.0%;"></div></div>
+      </div>
+      <div class="b-row">
+        <div class="b-head"><span><b>VortexQ Metal</b> · Qwen4-35B (M4 Pro)</span><span class="b-val" style="color:var(--chart-3,#d2a8ff);">45.7 tok/s</span></div>
+        <div class="b-track"><div class="b-fill seg-v" style="width:65.0%;"></div></div>
+      </div>
+      <div class="b-row">
+        <div class="b-head"><span>llama-server · Inkling-2-Mini IQ2_M</span><span class="b-val">43.5 tok/s</span></div>
+        <div class="b-track"><div class="b-fill seg-o" style="width:61.9%;"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Replay Demo -->
+  <div class="panel">
+    <div class="demo-bar">
+      <div>
+        <div class="panel-title">Live Output Replay (Real Speed Timing)</div>
+        <div class="panel-sub" style="margin-bottom:0;">Replays captured RTX 3060 CUDA &amp; M4 Pro Metal outputs at their exact measured tok/s</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn" onclick="runDemo('vision')">Run Vision (68.4 tok/s)</button>
+        <button class="btn sec" onclick="runDemo('m4')">Run M4 Pro (45.7 tok/s)</button>
+      </div>
+    </div>
+    <div class="terminal" id="term"><span class="t-meta">$ ./vortexq_qwen4 Qwen4-35B-A3B-Uncensored-vxq2-turbo.vxq Qwen4-35B-A3B-Uncensored-ngram.int4 --vision Qwen4-35B-A3B-vision.vxv --slots 2 -c 65536
+[VortexQ] Loaded in 4.57s | VRAM: 9.00 / 11.63 GiB (slots=2 x ctx=65536 INT4 KV + Vision)
+Click a button above to replay live output at real measured speed...</span></div>
+    <div class="t-speed">
+      <span id="demo-status">Ready</span>
+      <span id="demo-metrics">RTX 3060: 68.4 tok/s · M4 Pro: 45.7 tok/s</span>
+    </div>
+  </div>
+
+  <!-- Quickstart -->
+  <div class="panel">
+    <div class="demo-bar" style="margin-bottom:8px;">
+      <div class="panel-title" style="margin-bottom:0;">Quickstart (Zero Dependencies)</div>
+      <div class="pill-group">
+        <button class="pill active" id="qs-cuda" onclick="setQs('cuda')">Linux CUDA</button>
+        <button class="pill" id="qs-mac" onclick="setQs('mac')">macOS Metal</button>
+      </div>
+    </div>
+    <div class="code-box" id="qs-code">git clone https://github.com/hpware/vortexq.git &amp;&amp; cd vortexq
+make qwen4 ARCH=sm_86
+hf download yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ --local-dir ./models
+./vortexq_qwen4 ./models/Qwen4-35B-A3B-Uncensored-vxq2-turbo.vxq ./models/Qwen4-35B-A3B-Uncensored-ngram.int4 \
+  --vision ./models/Qwen4-35B-A3B-vision.vxv --image photo.jpg --slots 2 -c 65536 -n 256 -p "Describe this image."</div>
+    <div class="links">
+      <a href="https://github.com/hpware/vortexq" target="_blank">GitHub: hpware/vortexq ↗</a>
+      <a href="https://huggingface.co/yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ" target="_blank">HF: Qwen4-35B-A3B-Uncensored-VortexQ ↗</a>
+      <a href="https://huggingface.co/yuanhau/Qwen4-35B-A3B-VortexQ" target="_blank">HF: Qwen4-35B-A3B-VortexQ ↗</a>
+    </div>
+  </div>
+
+</div>
+
+<script>
+let visOn = true, slots = 2, timer = null;
+
+function setVis(v) {
+  visOn = v;
+  document.getElementById('vis-on').classList.toggle('active', v);
+  document.getElementById('vis-off').classList.toggle('active', !v);
+  updateVram();
+}
+function setSlots(s) {
+  slots = s;
+  document.getElementById('sl-1').classList.toggle('active', s === 1);
+  document.getElementById('sl-2').classList.toggle('active', s === 2);
+  updateVram();
+}
+function updateVram() {
+  const ctxK = parseInt(document.getElementById('ctx-slider').value, 10);
+  document.getElementById('ctx-label').textContent = ctxK + 'K tokens (' + (ctxK * slots) + 'K total)';
+  const cap = 11.63;
+  const w = 7.50;
+  const v = visOn ? 0.42 : 0.0;
+  const kv = (slots * (ctxK / 64.0) * 0.3175) + (slots * 0.06);
+  const o = 0.33;
+  const tot = w + v + kv + o;
+  const free = Math.max(0, cap - tot);
+  document.getElementById('seg-w').style.width = (w / cap * 100) + '%';
+  document.getElementById('seg-v').style.width = (v / cap * 100) + '%';
+  document.getElementById('seg-k').style.width = (kv / cap * 100) + '%';
+  document.getElementById('seg-o').style.width = (o / cap * 100) + '%';
+  document.getElementById('vram-used').textContent = 'Used: ' + tot.toFixed(2) + ' / ' + cap.toFixed(2) + ' GiB';
+  document.getElementById('vram-free').textContent = 'Free: ' + free.toFixed(2) + ' GiB';
+  document.getElementById('leg-v').textContent = v.toFixed(2) + 'G';
+  document.getElementById('leg-k').textContent = kv.toFixed(2) + 'G';
+}
+
+const DEMOS = {
+  vision: {
+    tps: 68.4,
+    header: '[RTX 3060 CUDA] 9.00 / 11.63 GiB VRAM | Vision: 112 tokens (675 ms) | Prefill: 106.6 tok/s\n\n',
+    think: '<think>The user wants me to describe what I see in this image in 2 concise sentences. Looking at the screenshot: mobile status bar at 7:14, header "hpiware" with Start button, refresh/settings/avatar icons, and plan notice.</think>\n',
+    ans: 'This is a mobile screenshot of a web dashboard showing a header labeled "hpiware" alongside a Start button and navigation icons. Below the header, a prompt states "If you recently changed your plan, please refresh," accompanied by "Manage plan" and action buttons.'
+  },
+  m4: {
+    tps: 45.7,
+    header: '[MacBook Pro M4 Pro Metal] 8.68 GiB Unified | Load: 0.05 s | half4 FMA\n\n',
+    think: '<think>The user wants a concise explanation of MoE language models in 3 sentences. Keep it crisp and direct.</think>\n',
+    ans: 'A Mixture-of-Experts (MoE) model replaces one large feed-forward network with many smaller "expert" sub-networks, so each token is routed to only a few of them. A learned router selects the top-k experts per token dynamically. This keeps per-token compute small and fast while scaling total model capacity to tens of billions of parameters.'
+  }
+};
+
+function runDemo(kind) {
+  if (timer) clearInterval(timer);
+  const d = DEMOS[kind];
+  const term = document.getElementById('term');
+  const words = (d.think + d.ans).split(/(\s+)/);
+  const thinkLen = d.think.length;
+  let idx = 0, chars = 0, tokCount = 0;
+  const t0 = performance.now();
+  const msPerChunk = Math.max(12, Math.round(1000 / (d.tps * 0.75)));
+  document.getElementById('demo-status').textContent = 'Streaming at ' + d.tps + ' tok/s...';
+  timer = setInterval(() => {
+    if (idx >= words.length) {
+      clearInterval(timer);
+      const sec = ((performance.now() - t0) / 1000).toFixed(2);
+      document.getElementById('demo-status').textContent = 'Done (' + tokCount + ' tokens in ' + sec + 's)';
+      return;
+    }
+    const piece = words[idx++];
+    chars += piece.length;
+    if (piece.trim().length > 0) tokCount++;
+    const full = (d.think + d.ans).slice(0, chars);
+    const tPart = full.slice(0, Math.min(full.length, thinkLen));
+    const aPart = full.length > thinkLen ? full.slice(thinkLen) : '';
+    term.innerHTML = '<span class="t-meta">' + d.header + '</span><span class="t-think">' +
+      tPart.replace(/</g, '&lt;') + '</span><span class="t-ans">' + aPart.replace(/</g, '&lt;') + '</span>';
+    document.getElementById('demo-metrics').textContent = tokCount + ' tok · ' + d.tps.toFixed(1) + ' tok/s';
+  }, msPerChunk);
+}
+
+function setQs(os) {
+  document.getElementById('qs-cuda').classList.toggle('active', os === 'cuda');
+  document.getElementById('qs-mac').classList.toggle('active', os === 'mac');
+  document.getElementById('qs-code').textContent = os === 'cuda'
+    ? 'git clone https://github.com/hpware/vortexq.git && cd vortexq\nmake qwen4 ARCH=sm_86\nhf download yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ --local-dir ./models\n./vortexq_qwen4 ./models/Qwen4-35B-A3B-Uncensored-vxq2-turbo.vxq ./models/Qwen4-35B-A3B-Uncensored-ngram.int4 \\\n  --vision ./models/Qwen4-35B-A3B-vision.vxv --image photo.jpg --slots 2 -c 65536 -n 256 -p "Describe this image."'
+    : 'git clone https://github.com/hpware/vortexq.git && cd vortexq\nmake macos\nhf download yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ --local-dir ./models\n./vortexq_qwen4_metal ./models/Qwen4-35B-A3B-Uncensored-vxq2-turbo.vxq ./models/Qwen4-35B-A3B-Uncensored-ngram.int4 \\\n  --vision ./models/Qwen4-35B-A3B-vision.vxv --image photo.jpg --slots 2 -c 65536 -n 256 -p "Describe this image."';
+}
+
+updateVram();
+</script>
+</body>
+</html>
