@@ -38,6 +38,8 @@ def compress_qwen4(
     model_id: str = "Qwen/Qwen4-35B-A3B",
     hf_repo: str = "yuanhau/Qwen4-35B-A3B-VortexQ",
     out_prefix: str = "Qwen4-35B-A3B",
+    all_vq2: bool = False,
+    skip_ngram: bool = False,
 ) -> dict:
     import gc
     import json
@@ -97,7 +99,8 @@ def compress_qwen4(
         return handles[fname].get_tensor(name)
 
     tok_blob = vxq.pack_tokenizer_blob(local_dir)
-    out_name = f"{out_prefix}-vxq2-turbo.vxq"
+    variant = "vxq2-hq" if all_vq2 else "vxq2-turbo"
+    out_name = f"{out_prefix}-{variant}.vxq"
     out_path = Path("/tmp") / out_name
     ngram_name = f"{out_prefix}-ngram.int4"
     ngram_path = Path("/tmp") / ngram_name
@@ -172,28 +175,29 @@ def compress_qwen4(
     # Stream all 128 shards -> INT4 packed codes (64 bytes/row) + fp16 scale (2 bytes/row)
     total_rows = 0
     dim_ng = 128
-    with open(ngram_path, "wb") as nf:
-        nf.write(struct.pack("<4sQQ", b"NG4I", 0, dim_ng))  # placeholder header
-        for sh in range(int(tc["split_ngram_parts"])):
-            w = get_tensor(f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{sh}.weight").to(dev, dtype=torch.float32)
-            rows, cols = w.shape
-            assert cols == dim_ng
-            # Symmetric INT4: q in [0..15], val ≈ (q - 7.5) * scale
-            mx = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-            sc = (mx / 7.5).squeeze(-1)
-            q = torch.clamp(torch.round(w / sc.unsqueeze(-1) + 7.5), 0, 15).to(torch.uint8)
-            packed = (q[:, 0::2] | (q[:, 1::2] << 4)).cpu().numpy()  # [rows, 64] uint8
-            sc_h = sc.to(torch.float16).cpu().numpy()               # [rows] fp16
-            # Store interleaved per row: 64 bytes codes + 2 bytes fp16 scale = 66 bytes/row (or pad to 68 bytes = 4-byte aligned!)
-            row_buf = np.zeros((rows, 68), dtype=np.uint8)
-            row_buf[:, :64] = packed
-            row_buf[:, 64:66] = sc_h.view(np.uint8).reshape(rows, 2)
-            nf.write(row_buf.tobytes())
-            total_rows += rows
-            del w, q
-        nf.seek(0)
-        nf.write(struct.pack("<4sQQ", b"NG4I", total_rows, dim_ng))
-    print(f"  PLE N-gram INT4 table: {total_rows:,} rows -> {ngram_path.stat().st_size / 1e6:.1f} MB", flush=True)
+    if not skip_ngram:
+        with open(ngram_path, "wb") as nf:
+            nf.write(struct.pack("<4sQQ", b"NG4I", 0, dim_ng))  # placeholder header
+            for sh in range(int(tc["split_ngram_parts"])):
+                w = get_tensor(f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{sh}.weight").to(dev, dtype=torch.float32)
+                rows, cols = w.shape
+                assert cols == dim_ng
+                mx = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                sc = (mx / 7.5).squeeze(-1)
+                q = torch.clamp(torch.round(w / sc.unsqueeze(-1) + 7.5), 0, 15).to(torch.uint8)
+                packed = (q[:, 0::2] | (q[:, 1::2] << 4)).cpu().numpy()
+                sc_h = sc.to(torch.float16).cpu().numpy()
+                row_buf = np.zeros((rows, 68), dtype=np.uint8)
+                row_buf[:, :64] = packed
+                row_buf[:, 64:66] = sc_h.view(np.uint8).reshape(rows, 2)
+                nf.write(row_buf.tobytes())
+                total_rows += rows
+                del w, q
+            nf.seek(0)
+            nf.write(struct.pack("<4sQQ", b"NG4I", total_rows, dim_ng))
+        print(f"  PLE N-gram INT4 table: {total_rows:,} rows -> {ngram_path.stat().st_size / 1e6:.1f} MB", flush=True)
+    else:
+        print("  Skipping PLE N-gram table pack (--skip-ngram, reusing existing .int4)", flush=True)
 
     # 3. Compress all 40 layers
     for li in range(num_layers):
@@ -238,7 +242,7 @@ def compress_qwen4(
         # 256 Routed Experts (92% of the 35B model!):
         #   Edge layers 0, 39 -> VQ2 (2.125 bpw)
         #   Middle layers 1..38 -> VQ15 (1.625 bpw, 4096-centroid H8-8D-VQ!)
-        exp_mode = vxq.TYPE_VQ2 if (li == 0 or li == num_layers - 1) else vxq.TYPE_VQ15
+        exp_mode = vxq.TYPE_VQ2 if (all_vq2 or li == 0 or li == num_layers - 1) else vxq.TYPE_VQ15
         gu = get_tensor(f"{lp}.mlp.experts.gate_up_proj")  # [256, 1024, 2048]
         dn = get_tensor(f"{lp}.mlp.experts.down_proj")     # [256, 2048, 512]
         snr_gu = add_vq(f"L{li}.moe.gu", gu, exp_mode)
@@ -255,62 +259,25 @@ def compress_qwen4(
 
     writer.finish()
     vxq_gb = out_path.stat().st_size / (1024**3)
-    ng_mb = ngram_path.stat().st_size / (1024**2)
+    ng_mb = ngram_path.stat().st_size / (1024**2) if ngram_path.exists() else 0.0
     elapsed = time.time() - t0
-    print(f"=== Finished {out_name}: {vxq_gb:.2f} GiB + {ngram_name}: {ng_mb:.1f} MB in {elapsed:.1f}s ===", flush=True)
+    print(f"=== Finished {out_name}: {vxq_gb:.2f} GiB in {elapsed:.1f}s ===", flush=True)
 
     token = os.environ.get("HF_TOKEN")
     if hf_repo and token:
         api = HfApi(token=token)
         api.create_repo(hf_repo, exist_ok=True, repo_type="model")
-        for fpath, fname in ((out_path, out_name), (ngram_path, ngram_name)):
+        uploads = [(out_path, out_name)]
+        if not skip_ngram and ngram_path.exists():
+            uploads.append((ngram_path, ngram_name))
+        for fpath, fname in uploads:
             api.upload_file(
                 path_or_fileobj=str(fpath),
                 path_in_repo=fname,
                 repo_id=hf_repo,
                 repo_type="model",
-                commit_message=f"Upload {fname} for VortexQ v2 Turbo Qwen4-35B-A3B",
+                commit_message=f"Upload {fname} for VortexQ v2 ({variant}) Qwen4-35B-A3B",
             )
-        readme = (
-            f"---\n"
-            f"license: apache-2.0\n"
-            f"base_model:\n"
-            f"  - {model_id}\n"
-            f"base_model_relation: quantized\n"
-            f"pipeline_tag: text-generation\n"
-            f"language:\n"
-            f"  - en\n"
-            f"  - zh\n"
-            f"tags:\n"
-            f"  - vortexq\n"
-            f"  - quantized\n"
-            f"  - vector-quantization\n"
-            f"  - hadamard\n"
-            f"  - qwen4\n"
-            f"  - moe\n"
-            f"  - cuda\n"
-            f"---\n\n"
-            f"# {hf_repo.split('/')[-1]}\n\n"
-            f"Compressed [`{model_id}`](https://huggingface.co/{model_id}) (70 GB BF16 + 41 GB PLE -> **{vxq_gb:.2f} GiB** GPU `.vxq` + **{ng_mb / 1024:.2f} GiB** INT4 host-mmap N-gram table, 0 MB VRAM) "
-            f"using **VortexQ v2 Turbo** (Block-256 RHT + 4,096-centroid Hadamard-8 Symmetry 8D-VQ at `1.625 bpw` + standalone `int8 dp4a` CUDA engine).\n\n"
-            f"- **Engine & Compressor:** [`https://github.com/hpware/vortexq`](https://github.com/hpware/vortexq)\n"
-            f"- **Note:** Text backbone only (`model.language_model.*`); vision encoder (`model.visual.*`) is omitted to fit in `<8 GiB` VRAM.\n"
-            f"- **Built with:** Gemini 4 Neon\n\n"
-            f"## Quickstart (RTX 3060 12 GB — ~69 tok/s @ 7.88 GiB VRAM)\n\n"
-            f"```bash\n"
-            f"git clone https://github.com/hpware/vortexq.git && cd vortexq\n"
-            f"make qwen4 ARCH=sm_86\n"
-            f"hf download {hf_repo} --local-dir ./models\n"
-            f"./vortexq_qwen4 ./models/{out_name} ./models/{ngram_name} -c 4096 -n 256 -p \"Hello!\"\n"
-            f"```\n"
-        )
-        api.upload_file(
-            path_or_fileobj=readme.encode("utf-8"),
-            path_in_repo="README.md",
-            repo_id=hf_repo,
-            repo_type="model",
-            commit_message="Add README",
-        )
         print(f"Uploaded to https://huggingface.co/{hf_repo}", flush=True)
 
     return {
@@ -327,6 +294,11 @@ def main(
     model_id: str = "Qwen/Qwen4-35B-A3B",
     hf_repo: str = "yuanhau/Qwen4-35B-A3B-VortexQ",
     out_prefix: str = "Qwen4-35B-A3B",
+    all_vq2: bool = False,
+    skip_ngram: bool = False,
 ):
-    res = compress_qwen4.remote(model_id=model_id, hf_repo=hf_repo, out_prefix=out_prefix)
+    res = compress_qwen4.remote(
+        model_id=model_id, hf_repo=hf_repo, out_prefix=out_prefix,
+        all_vq2=all_vq2, skip_ngram=skip_ngram,
+    )
     print("RESULT:", res)
