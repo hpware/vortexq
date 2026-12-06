@@ -1294,7 +1294,7 @@ int main(int argc, char** argv) {
                 if (r_next == (int)hdr.eos_token_id || r_next == im_end) break;
                 std::string piece = tok.decode_token(r_next);
                 if (stream_hex) {
-                    fputs("TOK ", stdout);
+                    fputs("T ", stdout);
                     for (unsigned char c : piece) fprintf(stdout, "%02x", c);
                     fputc('\n', stdout);
                     fflush(stdout);
