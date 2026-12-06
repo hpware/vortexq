@@ -258,7 +258,15 @@ public:
             if (text[j] == '\n' || text[j] == '\r') {
                 while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
             } else {
-                if (text[j] == ' ') j++;
+                if (text[j] == ' ') {
+                    j++;
+                    if (j < text.size() && text[j] == '<') {
+                        auto sub = encode_bpe_piece(text.substr(i, j - i));
+                        out.insert(out.end(), sub.begin(), sub.end());
+                        i = j;
+                        continue;
+                    }
+                }
                 if (j < text.size() && std::isalpha((unsigned char)text[j])) {
                     while (j < text.size() && std::isalpha((unsigned char)text[j])) j++;
                 } else if (j < text.size() && std::isdigit((unsigned char)text[j])) {
@@ -1969,8 +1977,76 @@ int main(int argc, char** argv) {
         }
     };
 
+    // 2-slot exact-boundary Prefix KV + DeltaNet State Cache (~63 MB/slot: sys_snap + turn_snap)
+    struct PrefixSnap {
+        std::vector<int> tokens;
+        int64_t hist[3] = {0, 0, 0};
+        std::vector<float*> la_state;
+        std::vector<float*> la_conv;
+        float* ple_conv = nullptr;
+        bool on_gpu = false;
+        bool allocated = false;
+
+        void alloc(const std::vector<Qwen4Layer>& layers_ref) {
+            if (allocated) return;
+            size_t free_m = 0, total_m = 0;
+            cudaMemGetInfo(&free_m, &total_m);
+            on_gpu = (free_m > (size_t)280 * 1024 * 1024);
+            la_state.assign(layers_ref.size(), nullptr);
+            la_conv.assign(layers_ref.size(), nullptr);
+            for (size_t l = 0; l < layers_ref.size(); ++l) {
+                if (!layers_ref[l].is_full_attn) {
+                    if (on_gpu) {
+                        CUDA_CHECK(cudaMalloc(&la_state[l], Q4_LA_VH * 128 * 128 * sizeof(float)));
+                        CUDA_CHECK(cudaMalloc(&la_conv[l], 3 * Q4_LA_QKV * sizeof(float)));
+                    } else {
+                        CUDA_CHECK(cudaMallocHost(&la_state[l], Q4_LA_VH * 128 * 128 * sizeof(float)));
+                        CUDA_CHECK(cudaMallocHost(&la_conv[l], 3 * Q4_LA_QKV * sizeof(float)));
+                    }
+                }
+            }
+            if (on_gpu) CUDA_CHECK(cudaMalloc(&ple_conv, 9 * Q4_HCH * sizeof(float)));
+            else CUDA_CHECK(cudaMallocHost(&ple_conv, 9 * Q4_HCH * sizeof(float)));
+            allocated = true;
+        }
+    };
+    PrefixSnap sys_snap, turn_snap;
+    std::vector<int> kv_tokens;
+
+    auto save_snap = [&](PrefixSnap& snap, const std::vector<int>& toks, int len) {
+        if (!snap.allocated) snap.alloc(layers);
+        cudaMemcpyKind kind = snap.on_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            if (!layers[l].is_full_attn) {
+                CUDA_CHECK(cudaMemcpyAsync(snap.la_state[l], la_state[l], Q4_LA_VH * 128 * 128 * sizeof(float), kind, stream));
+                CUDA_CHECK(cudaMemcpyAsync(snap.la_conv[l], la_conv_st[l], 3 * Q4_LA_QKV * sizeof(float), kind, stream));
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(snap.ple_conv, ple_conv_st, 9 * Q4_HCH * sizeof(float), kind, stream));
+        snap.tokens.assign(toks.begin(), toks.begin() + len);
+        snap.hist[0] = hist[0]; snap.hist[1] = hist[1]; snap.hist[2] = hist[2];
+    };
+
+    auto restore_snap = [&](const PrefixSnap& snap) {
+        cudaMemcpyKind kind = snap.on_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            if (!layers[l].is_full_attn) {
+                CUDA_CHECK(cudaMemcpyAsync(la_state[l], snap.la_state[l], Q4_LA_VH * 128 * 128 * sizeof(float), kind, stream));
+                CUDA_CHECK(cudaMemcpyAsync(la_conv_st[l], snap.la_conv[l], 3 * Q4_LA_QKV * sizeof(float), kind, stream));
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(ple_conv_st, snap.ple_conv, 9 * Q4_HCH * sizeof(float), kind, stream));
+        hist[0] = snap.hist[0]; hist[1] = snap.hist[1]; hist[2] = snap.hist[2];
+    };
+
+    auto snap_matches = [&](const PrefixSnap& snap, const std::vector<int>& r_ids, int n_pf) -> bool {
+        size_t sl = snap.tokens.size();
+        if (sl == 0 || (int)sl >= n_pf || kv_tokens.size() < sl) return false;
+        return std::equal(snap.tokens.begin(), snap.tokens.end(), r_ids.begin()) &&
+               std::equal(snap.tokens.begin(), snap.tokens.end(), kv_tokens.begin());
+    };
+
     auto run_request = [&](const std::string& req_prompt, const std::string& req_img, int req_max_tok, bool stream_hex) {
-        reset_states();
         half* req_vis = nullptr;
         int req_nvis = 0;
         double vis_ms = 0.0;
@@ -2005,11 +2081,40 @@ int main(int argc, char** argv) {
         auto t_pf0 = std::chrono::steady_clock::now();
         int n_pf = std::min((int)r_ids.size(), max_ctx);
         int pos = 0;
-        // Batched prefill (chunks of up to PF_MAX_B=16) for all tokens except the final one
+        // Exact-boundary Prefix KV + DeltaNet State Cache lookup (text-only requests)
+        if (req_nvis == 0 && snap_matches(turn_snap, r_ids, n_pf)) {
+            restore_snap(turn_snap);
+            pos = (int)turn_snap.tokens.size();
+        } else if (req_nvis == 0 && snap_matches(sys_snap, r_ids, n_pf)) {
+            restore_snap(sys_snap);
+            pos = (int)sys_snap.tokens.size();
+        } else {
+            reset_states();
+            kv_tokens.clear();
+        }
+
+        // Find end of first <|im_end|> (system + tools block) as system snapshot boundary
+        int sys_boundary = -1;
+        if (req_nvis == 0 && im_end >= 0) {
+            for (int k = 0; k + 1 < n_pf; ++k) {
+                if (r_ids[k] == im_end) {
+                    sys_boundary = k + 1;
+                    break;
+                }
+            }
+            if (sys_boundary < 32 || sys_boundary >= n_pf - 1) sys_boundary = -1;
+        }
+
+        // Batched prefill (chunks of up to PF_MAX_B=32) for all tokens except the final one
         while (pos + 1 < n_pf) {
-            int chunk = std::min(PF_MAX_B, (n_pf - 1) - pos);
+            int limit = (n_pf - 1) - pos;
+            if (sys_boundary > pos && sys_boundary < n_pf) limit = std::min(limit, sys_boundary - pos);
+            int chunk = std::min(PF_MAX_B, limit);
             run_prefill_chunk(r_ids, r_vmap, req_vis, pos, chunk);
             pos += chunk;
+            if (sys_boundary > 0 && pos == sys_boundary) {
+                save_snap(sys_snap, r_ids, sys_boundary);
+            }
         }
         // Final prompt token via CUDA Graph exec_dec to produce first generated token
         if (pos < n_pf) {
@@ -2025,6 +2130,10 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
         if (req_vis) cudaFree(req_vis);
+
+        // Track exact token sequence currently stored in Full-Attention KV cache
+        if (req_nvis == 0) kv_tokens.assign(r_ids.begin(), r_ids.begin() + n_pf);
+        else kv_tokens.clear();
 
         auto t_dec0 = std::chrono::steady_clock::now();
         int generated = 0;
@@ -2045,10 +2154,15 @@ int main(int argc, char** argv) {
                 upload_ple_for_token(next_tok);
                 CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+                if (req_nvis == 0) kv_tokens.push_back(next_tok);
                 CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 pos++;
             }
+        }
+        // Snapshot full multi-turn state for instant follow-up turns
+        if (req_nvis == 0 && (int)kv_tokens.size() == pos && pos >= 32) {
+            save_snap(turn_snap, kv_tokens, pos);
         }
         double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
         if (stream_hex) {

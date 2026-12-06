@@ -304,7 +304,15 @@ struct BPETokenizer {
             if (text[j] == '\n' || text[j] == '\r') {
                 while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
             } else {
-                if (text[j] == ' ') j++;
+                if (text[j] == ' ') {
+                    j++;
+                    if (j < text.size() && text[j] == '<') {
+                        auto sub = encode_piece(text.substr(i, j - i));
+                        out.insert(out.end(), sub.begin(), sub.end());
+                        i = j;
+                        continue;
+                    }
+                }
                 if (j < text.size() && std::isalpha((unsigned char)text[j])) {
                     while (j < text.size() && std::isalpha((unsigned char)text[j])) j++;
                 } else if (j < text.size() && std::isdigit((unsigned char)text[j])) {
