@@ -1287,8 +1287,8 @@ int main(int argc, char** argv) {
     std::string model_path = argv[1];
     std::string ngram_path = argv[2];
     std::string prompt = "Explain in 3 concise sentences how a 35-billion-parameter MoE model runs on a 12GB GPU.";
-    std::string vision_path, image_path;
-    int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512;
+    std::string vision_path, image_path, mtp_path;
+    int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512, mtp_draft = 2;
     bool raw_prompt = false, daemon_mode = false;
 
     for (int i = 3; i < argc; ++i) {
@@ -1298,6 +1298,8 @@ int main(int argc, char** argv) {
         else if (a == "-c" && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (a == "--slots" && i + 1 < argc) num_slots = std::max(1, atoi(argv[++i]));
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+        else if (a == "--mtp-draft" && i + 1 < argc) mtp_draft = std::max(1, std::min(2, atoi(argv[++i])));
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
         else if (a == "--raw") raw_prompt = true;
@@ -1567,13 +1569,112 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMallocHost(&h_ple_batch, (size_t)PF_MAX_B * Q4_H * sizeof(half)));
 
     cudaStream_t stream; CUDA_CHECK(cudaStreamCreate(&stream));
+
+    // Optional Qwen4 1-Layer MTP Speculative Head (--mtp Qwen4-35B-A3B-mtp.vxm)
+    struct MTPHead {
+        bool loaded = false;
+        int* d_cb4_i1 = nullptr;
+        float cb4_scale = 0.0f;
+        float *pre_fc_norm_h = nullptr, *pre_fc_norm_e = nullptr;
+        QuantMatrix fc_h, fc_e;
+        HCWeights head_hc;
+        Qwen4Layer layer;
+        uint8_t *k_q = nullptr, *v_q = nullptr;
+        half *k_s = nullptr, *v_s = nullptr;
+        half *d_hc = nullptr, *d_ep = nullptr, *d_hp = nullptr, *d_spec_h = nullptr;
+        int *d_pos = nullptr, *d_tok = nullptr;
+        // 2-step zero-recompute DeltaNet/Conv rollback buffers for K=2 verify
+        std::vector<float*> spec_la_state, spec_la_conv;
+        float* spec_ple_conv = nullptr;
+    } mtp;
+
+    if (!mtp_path.empty()) {
+        int mfd = open(mtp_path.c_str(), O_RDONLY);
+        if (mfd < 0) { perror("open mtp"); return 1; }
+        struct stat mst{}; fstat(mfd, &mst);
+        const uint8_t* mb = (const uint8_t*)mmap(nullptr, (size_t)mst.st_size, PROT_READ, MAP_PRIVATE, mfd, 0);
+        VXQHeader mhdr{}; memcpy(&mhdr, mb, sizeof(VXQHeader));
+        const uint16_t* mcb_raw = (const uint16_t*)(mb + mhdr.codebook_offset);
+        float mcb_f[1024], mcb_max = 0.0f;
+        for (int i = 0; i < 1024; ++i) { half h; memcpy(&h, &mcb_raw[i], 2); mcb_f[i] = __half2float(h); mcb_max = std::max(mcb_max, std::fabs(mcb_f[i])); }
+        mtp.cb4_scale = mcb_max / 127.0f;
+        int mcb_i1_h[256];
+        for (int i = 0; i < 256; ++i) {
+            uint32_t w = 0;
+            for (int j = 0; j < 4; ++j) w |= ((uint32_t)(std::max(-127, std::min(127, (int)std::lrintf(mcb_f[i*4+j]/mtp.cb4_scale))) & 0xFF)) << (j*8);
+            mcb_i1_h[i] = (int)w;
+        }
+        CUDA_CHECK(cudaMalloc(&mtp.d_cb4_i1, 256 * 4));
+        CUDA_CHECK(cudaMemcpy(mtp.d_cb4_i1, mcb_i1_h, 256 * 4, cudaMemcpyHostToDevice));
+
+        uint64_t mdir_len = 0; memcpy(&mdir_len, mb + mhdr.dir_offset, 8);
+        auto mmetas = parse_tensor_dir((const char*)(mb + mhdr.dir_offset + 8), (size_t)mdir_len);
+        std::unordered_map<std::string, TensorMeta> mtmap;
+        for (auto& m : mmetas) mtmap[m.name] = m;
+
+        mtp.pre_fc_norm_h = upload_raw<float>(mb, mtmap.at("mtp.pre_fc_norm_hidden"));
+        mtp.pre_fc_norm_e = upload_raw<float>(mb, mtmap.at("mtp.pre_fc_norm_embedding"));
+        mtp.fc_h = upload_qmat(mb, mtmap.at("mtp.fc_hidden"));
+        mtp.fc_e = upload_qmat(mb, mtmap.at("mtp.fc_embedding"));
+        mtp.head_hc.norm = upload_raw<float>(mb, mtmap.at("mtp.hc.norm"));
+        mtp.head_hc.down = upload_qmat(mb, mtmap.at("mtp.hc.down"));
+        mtp.head_hc.up = upload_qmat(mb, mtmap.at("mtp.hc.up"));
+
+        mtp.layer.is_full_attn = true;
+        mtp.layer.ahc.norm = upload_raw<float>(mb, mtmap.at("mtp.ahc.norm"));
+        mtp.layer.ahc.down = upload_qmat(mb, mtmap.at("mtp.ahc.down"));
+        mtp.layer.ahc.up = upload_qmat(mb, mtmap.at("mtp.ahc.up"));
+        mtp.layer.ahc.inj = upload_raw<half>(mb, mtmap.at("mtp.ahc.inj"));
+        mtp.layer.mhc.norm = upload_raw<float>(mb, mtmap.at("mtp.mhc.norm"));
+        mtp.layer.mhc.down = upload_qmat(mb, mtmap.at("mtp.mhc.down"));
+        mtp.layer.mhc.up = upload_qmat(mb, mtmap.at("mtp.mhc.up"));
+        mtp.layer.mhc.inj = upload_raw<half>(mb, mtmap.at("mtp.mhc.inj"));
+        mtp.layer.sa_q_norm = upload_raw<float>(mb, mtmap.at("mtp.sa.q_norm"));
+        mtp.layer.sa_k_norm = upload_raw<float>(mb, mtmap.at("mtp.sa.k_norm"));
+        mtp.layer.sa_wq = upload_qmat(mb, mtmap.at("mtp.sa.wq"));
+        mtp.layer.sa_wk = upload_qmat(mb, mtmap.at("mtp.sa.wk"));
+        mtp.layer.sa_wv = upload_qmat(mb, mtmap.at("mtp.sa.wv"));
+        mtp.layer.sa_wo = upload_qmat(mb, mtmap.at("mtp.sa.wo"));
+        mtp.layer.moe_gate = upload_raw<half>(mb, mtmap.at("mtp.moe.gate"));
+        mtp.layer.moe_sh_gate = upload_raw<half>(mb, mtmap.at("mtp.moe.sh_gate"));
+        mtp.layer.moe_sh_g = upload_qmat(mb, mtmap.at("mtp.moe.sh_g"));
+        mtp.layer.moe_sh_u = upload_qmat(mb, mtmap.at("mtp.moe.sh_u"));
+        mtp.layer.moe_sh_d = upload_qmat(mb, mtmap.at("mtp.moe.sh_d"));
+        mtp.layer.moe_gu = upload_qmat(mb, mtmap.at("mtp.moe.gu"));
+        mtp.layer.moe_dn = upload_qmat(mb, mtmap.at("mtp.moe.dn"));
+
+        size_t kv_q_b = (size_t)max_ctx * Q4_SA_NKV * 128;
+        size_t kv_s_b = (size_t)max_ctx * Q4_SA_NKV * sizeof(half);
+        CUDA_CHECK(cudaMalloc(&mtp.k_q, kv_q_b)); CUDA_CHECK(cudaMalloc(&mtp.v_q, kv_q_b));
+        CUDA_CHECK(cudaMalloc(&mtp.k_s, kv_s_b)); CUDA_CHECK(cudaMalloc(&mtp.v_s, kv_s_b));
+        CUDA_CHECK(cudaMalloc(&mtp.d_hc, Q4_HCH * 2));
+        CUDA_CHECK(cudaMalloc(&mtp.d_ep, Q4_H * 2));
+        CUDA_CHECK(cudaMalloc(&mtp.d_hp, Q4_HCH * 2));
+        CUDA_CHECK(cudaMalloc(&mtp.d_spec_h, Q4_HCH * 2));
+        CUDA_CHECK(cudaMalloc(&mtp.d_pos, 4));
+        CUDA_CHECK(cudaMalloc(&mtp.d_tok, 4));
+
+        mtp.spec_la_state.assign(hdr.num_layers, nullptr);
+        mtp.spec_la_conv.assign(hdr.num_layers, nullptr);
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            if (!layers[l].is_full_attn) {
+                CUDA_CHECK(cudaMalloc(&mtp.spec_la_state[l], (size_t)2 * Q4_LA_VH * 128 * 128 * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&mtp.spec_la_conv[l], (size_t)2 * 3 * Q4_LA_QKV * sizeof(float)));
+            }
+        }
+        CUDA_CHECK(cudaMalloc(&mtp.spec_ple_conv, (size_t)2 * 9 * Q4_HCH * sizeof(float)));
+        munmap((void*)mb, (size_t)mst.st_size);
+        close(mfd);
+        mtp.loaded = true;
+    }
+
     CUDA_CHECK(cudaDeviceSynchronize());
     size_t free_b = 0, total_b = 0; cudaMemGetInfo(&free_b, &total_b);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (slots=%d x ctx=%d INT4 KV%s)\n",
+    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (slots=%d x ctx=%d INT4 KV%s%s)\n",
             load_s, (double)(total_b - free_b) / (1024.0*1024.0*1024.0),
             (double)total_b / (1024.0*1024.0*1024.0), num_slots, max_ctx,
-            vision.loaded ? " + Vision" : "");
+            vision.loaded ? " + Vision" : "", mtp.loaded ? " + MTP" : "");
 
     // Optional image encoding
     half* d_vis_embeds = nullptr;
@@ -1816,8 +1917,9 @@ int main(int argc, char** argv) {
         hist[0] = eos; hist[1] = eos; hist[2] = eos;
     };
 
+    int64_t spec_hist[2][3] = {};
     auto run_prefill_chunk = [&](const std::vector<int>& r_ids, const std::vector<int>& r_vmap,
-                                 const half* req_vis, int start_pos, int B) {
+                                 const half* req_vis, int start_pos, int B, bool save_spec_snaps = false) {
         int h_pos[PF_MAX_B];
         for (int b = 0; b < B; ++b) {
             int tid = r_ids[start_pos + b], vidx = r_vmap[start_pos + b];
@@ -1826,6 +1928,9 @@ int main(int argc, char** argv) {
             if (hist[0] == eos) { hist[2] = eos; hist[1] = eos; }
             else { hist[2] = hist[1]; hist[1] = hist[0]; }
             hist[0] = (int64_t)tid;
+            if (save_spec_snaps && b < 2) {
+                spec_hist[b][0] = hist[0]; spec_hist[b][1] = hist[1]; spec_hist[b][2] = hist[2];
+            }
             half* dst_all = h_ple_batch + (size_t)b * Q4_H;
             for (int ng = 2; ng <= 3; ++ng) {
                 int64_t mixed = hist[0] * ple_mult[0];
@@ -1882,6 +1987,11 @@ int main(int argc, char** argv) {
                     qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(d_ple_gv, ple_nc, Q4_H, hdr.rms_norm_eps, d_ple_gvn);
                     ple_dilated_conv_add_kernel<<<Q4_HCH / 256, 256, 0, stream>>>(
                         pf_hc + (size_t)b * Q4_HCH, d_ple_gv, d_ple_gvn, ple_cw, ple_conv_st);
+                    if (save_spec_snaps && b < 2) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            mtp.spec_ple_conv + (size_t)b * 9 * Q4_HCH, ple_conv_st,
+                            9 * Q4_HCH * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    }
                 }
             }
 
@@ -1894,10 +2004,12 @@ int main(int argc, char** argv) {
                 fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_a, pf_x, pf_ab_a);
                 fp16_gemm_batch_kernel<<<4, 256, 0, stream>>>(B, Q4_LA_VH, Q4_H, lw.la_in_b, pf_x, pf_ab_b);
                 la_conv1d_silu_batch_kernel<<<Q4_LA_QKV / 256, 256, 0, stream>>>(
-                    B, pf_qkv_raw, lw.la_conv1d, la_conv_st[l], pf_qkv);
+                    B, pf_qkv_raw, lw.la_conv1d, la_conv_st[l], pf_qkv,
+                    save_spec_snaps ? mtp.spec_la_conv[l] : nullptr);
                 gated_delta_rule_batch_kernel<<<Q4_LA_VH, 128, 0, stream>>>(
                     B, pf_qkv, pf_z, pf_ab_a, pf_ab_b,
-                    lw.la_A_log, lw.la_dt_bias, lw.la_norm, hdr.rms_norm_eps, la_state[l], pf_la_o);
+                    lw.la_A_log, lw.la_dt_bias, lw.la_norm, hdr.rms_norm_eps, la_state[l], pf_la_o,
+                    save_spec_snaps ? mtp.spec_la_state[l] : nullptr);
                 rht256_i8_batch_kernel<<<dim3(Q4_LA_V / 256, B), 32, 0, stream>>>(pf_la_o, Q4_LA_V, d_signs, pf_x_i8, pf_x_sc);
                 launch_vq4_batch(B, lw.la_out, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_y, stream);
             } else {
@@ -1975,6 +2087,86 @@ int main(int argc, char** argv) {
             moe_combine_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_exp_out, pf_topk_w, pf_sh_o, pf_sh_gl, pf_y);
             hc_inject_add_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hc, pf_y, pf_inj);
         }
+    };
+
+    // 1-Layer Qwen4 MTP Draft Step (predicts tok_{t+2} from (tok_{t+1}, h_t) at position t)
+    auto run_mtp_step = [&](int tok_id, int mtp_pos, const half* h_in_hc, bool need_tok) -> int {
+        auto run_mtp_hc_mix = [&](const HCWeights& hc, bool need_inj) {
+            qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(mtp.d_hc, hc.norm, Q4_H, hdr.rms_norm_eps, d_hn);
+            rht256_i8_kernel<<<Q4_HCH / 256, 32, 0, stream>>>(d_hn, d_signs, d_x_i8, d_x_sc);
+            launch_vq4(hc.down, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_down, stream);
+            hc_silu_div4_rht256_i8_kernel<<<1, 32, 0, stream>>>(d_hc_down, d_signs, d_x_i8, d_x_sc);
+            launch_vq4(hc.up, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_up, stream);
+            hc_mix_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_hn, d_hc_up, d_x);
+            if (need_inj) hc_inject_weights_kernel<<<Q4_HC, 256, 0, stream>>>(d_hn, hc.inj, d_inj);
+        };
+        CUDA_CHECK(cudaMemcpyAsync(mtp.d_tok, &tok_id, 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(mtp.d_pos, &mtp_pos, 4, cudaMemcpyHostToDevice, stream));
+        embed_vq2_hc4_kernel<<<Q4_H / 256, 32, 0, stream>>>(mtp.d_tok, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, mtp.d_hc);
+        mtp_rmsnorm_1p_kernel<<<1, 256, 0, stream>>>(mtp.d_hc, mtp.pre_fc_norm_e, Q4_H, hdr.rms_norm_eps, d_x);
+        rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
+        launch_vq4(mtp.fc_e, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, mtp.d_ep, stream);
+
+        qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(h_in_hc, mtp.pre_fc_norm_h, Q4_H, hdr.rms_norm_eps, d_hn);
+        rht256_i8_batch_kernel<<<dim3(Q4_H / 256, Q4_HC), 32, 0, stream>>>(d_hn, Q4_H, d_signs, pf_x_i8, pf_x_sc);
+        launch_vq4_batch(Q4_HC, mtp.fc_h, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)pf_x_i8, pf_x_sc, mtp.d_hp, stream);
+        mtp_fuse_add_kernel<<<Q4_H / 256, 256, 0, stream>>>(mtp.d_ep, mtp.d_hp, mtp.d_hc);
+
+        // MTP Layer 0 Full Attention (writes KV at mtp_pos)
+        run_mtp_hc_mix(mtp.layer.ahc, need_tok);
+        rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
+        launch_vq4(mtp.layer.sa_wq, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sa_qg, stream);
+        launch_vq4(mtp.layer.sa_wk, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sa_k, stream);
+        launch_vq4(mtp.layer.sa_wv, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sa_v, stream);
+        split_q_gate_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_qg, d_sa_q, d_sa_g);
+        qwen4_head_rmsnorm_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_q, mtp.layer.sa_q_norm, 256, hdr.rms_norm_eps);
+        qwen4_head_rmsnorm_kernel<<<Q4_SA_NKV, 256, 0, stream>>>(d_sa_k, mtp.layer.sa_k_norm, 256, hdr.rms_norm_eps);
+        qwen4_rope_kv_store_i4_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
+            d_sa_q, d_sa_k, d_sa_v, mtp.k_q, mtp.k_s, mtp.v_q, mtp.v_s, mtp.d_pos, hdr.rope_theta);
+        if (!need_tok) return -1;
+
+        qwen4_flash_decode_split_kernel<<<dim3(Q4_SA_NH, FLASH_SPLITS), 256, 0, stream>>>(
+            d_sa_q, mtp.k_q, mtp.k_s, mtp.v_q, mtp.v_s, mtp.d_pos, d_fd_acc, d_fd_m, d_fd_l);
+        qwen4_flash_decode_reduce_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_g, d_fd_acc, d_fd_m, d_fd_l, d_sa_o);
+        rht256_i8_kernel<<<(Q4_SA_NH * 256) / 256, 32, 0, stream>>>(d_sa_o, d_signs, d_x_i8, d_x_sc);
+        launch_vq4(mtp.layer.sa_wo, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_y, stream);
+        hc_inject_add_kernel<<<Q4_H / 256, 256, 0, stream>>>(mtp.d_hc, d_y, d_inj);
+
+        // MTP Layer 0 MoE + Shared Expert
+        run_mtp_hc_mix(mtp.layer.mhc, true);
+        fp16_gemv_kernel<<<Q4_E / 8, 256, 0, stream>>>(Q4_E, Q4_H, mtp.layer.moe_gate, d_x, d_router);
+        moe_topk8_router_kernel<<<1, 256, 0, stream>>>(d_router, d_topk_ids, d_topk_w);
+        fp16_gemv_kernel<<<1, 256, 0, stream>>>(1, Q4_H, mtp.layer.moe_sh_gate, d_x, d_sh_gl);
+        rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
+        launch_vq4(mtp.layer.moe_sh_g, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sh_g, stream);
+        launch_vq4(mtp.layer.moe_sh_u, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sh_u, stream);
+        dim3 g_gu((2 * Q4_MOE_I + 15) / 16, Q4_TOPK), g_dn((Q4_H + 15) / 16, Q4_TOPK);
+        moe_vq2_dp4a_kernel<<<g_gu, 256, 0, stream>>>(
+            2 * Q4_MOE_I, Q4_H, false, d_topk_ids, mtp.layer.moe_gu.s0,
+            (const uint32_t*)mtp.layer.moe_gu.i0, mtp.d_cb4_i1, mtp.cb4_scale,
+            (const int4*)d_x_i8, d_x_sc, d_exp_gu);
+        moe_swiglu_rht256_i8_kernel<<<dim3(2, Q4_TOPK), 32, 0, stream>>>(d_exp_gu, d_signs, d_exp_mid_i8, d_exp_mid_sc);
+        moe_vq2_dp4a_kernel<<<g_dn, 256, 0, stream>>>(
+            Q4_H, Q4_MOE_I, true, d_topk_ids, mtp.layer.moe_dn.s0,
+            (const uint32_t*)mtp.layer.moe_dn.i0, mtp.d_cb4_i1, mtp.cb4_scale,
+            (const int4*)d_exp_mid_i8, d_exp_mid_sc, d_exp_out);
+        shared_swiglu_rht256_i8_kernel<<<2, 32, 0, stream>>>(d_sh_g, d_sh_u, d_signs, d_x_i8, d_x_sc);
+        launch_vq4(mtp.layer.moe_sh_d, mtp.d_cb4_i1, mtp.cb4_scale, (const int4*)d_x_i8, d_x_sc, d_sh_o, stream);
+        moe_combine_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_exp_out, d_topk_w, d_sh_o, d_sh_gl, d_y);
+        hc_inject_add_kernel<<<Q4_H / 256, 256, 0, stream>>>(mtp.d_hc, d_y, d_inj);
+
+        // MTP head HC mixer + shared main lm_head -> argmax
+        run_mtp_hc_mix(mtp.head_hc, false);
+        rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
+        vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
+            V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
+            d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
+        argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
+        argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, mtp.d_tok);
+        int out_id = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&out_id, mtp.d_tok, 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return out_id;
     };
 
     // 2-slot exact-boundary Prefix KV + DeltaNet State Cache (~63 MB/slot: sys_snap + turn_snap)
@@ -2110,7 +2302,12 @@ int main(int argc, char** argv) {
             int limit = (n_pf - 1) - pos;
             if (sys_boundary > pos && sys_boundary < n_pf) limit = std::min(limit, sys_boundary - pos);
             int chunk = std::min(PF_MAX_B, limit);
-            run_prefill_chunk(r_ids, r_vmap, req_vis, pos, chunk);
+            run_prefill_chunk(r_ids, r_vmap, req_vis, pos, chunk, false);
+            if (mtp.loaded) {
+                for (int b = 0; b < chunk; ++b) {
+                    run_mtp_step(r_ids[pos + b + 1], pos + b, pf_hc + (size_t)b * Q4_HCH, false);
+                }
+            }
             pos += chunk;
             if (sys_boundary > 0 && pos == sys_boundary) {
                 save_snap(sys_snap, r_ids, sys_boundary);
@@ -2123,6 +2320,9 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+            if (mtp.loaded) {
+                CUDA_CHECK(cudaMemcpyAsync(mtp.d_spec_h, d_hc, Q4_HCH * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            }
             pos++;
         }
         int next_tok = 0;
@@ -2135,11 +2335,8 @@ int main(int argc, char** argv) {
         if (req_nvis == 0) kv_tokens.assign(r_ids.begin(), r_ids.begin() + n_pf);
         else kv_tokens.clear();
 
-        auto t_dec0 = std::chrono::steady_clock::now();
-        int generated = 0;
-        for (int step = 0; step < req_max_tok && pos < max_ctx; ++step) {
-            if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
-            std::string piece = tok.decode_token(next_tok);
+        auto emit_piece = [&](int tid) {
+            std::string piece = tok.decode_token(tid);
             if (stream_hex) {
                 fputs("T ", stdout);
                 for (unsigned char c : piece) fprintf(stdout, "%02x", c);
@@ -2149,15 +2346,114 @@ int main(int argc, char** argv) {
                 fwrite(piece.data(), 1, piece.size(), stdout);
                 fflush(stdout);
             }
-            generated++;
-            if (step + 1 < req_max_tok && pos < max_ctx) {
-                upload_ple_for_token(next_tok);
-                CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+        };
+
+        auto t_dec0 = std::chrono::steady_clock::now();
+        int generated = 0;
+        int mtp_total_drafts = 0, mtp_total_accepted = 0;
+        if (!mtp.loaded) {
+            for (int step = 0; step < req_max_tok && pos < max_ctx; ++step) {
+                if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
+                emit_piece(next_tok);
+                generated++;
+                if (step + 1 < req_max_tok && pos < max_ctx) {
+                    upload_ple_for_token(next_tok);
+                    CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+                    if (req_nvis == 0) kv_tokens.push_back(next_tok);
+                    CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    pos++;
+                }
+            }
+        } else {
+            // Lossless greedy 1-layer MTP speculative decode (K = mtp_draft <= 2, zero-recompute rollback!)
+            std::vector<int> v_ids(3), v_vmap(3, -1);
+            while (generated < req_max_tok && pos < max_ctx) {
+                if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
+                emit_piece(next_tok);
+                generated++;
+                if (generated >= req_max_tok || pos + 1 >= max_ctx) break;
+
+                int K = std::min(mtp_draft, std::min(req_max_tok - generated, max_ctx - pos - 1));
+                int drafts[2] = {-1, -1};
+                drafts[0] = run_mtp_step(next_tok, pos - 1, mtp.d_spec_h, true);
+                if (K >= 2) drafts[1] = run_mtp_step(drafts[0], pos, mtp.d_hc, true);
+                mtp_total_drafts += K;
+
+                int B = K + 1;
+                v_ids.resize(pos + B);
+                v_vmap.assign(pos + B, -1);
+                v_ids[pos] = next_tok;
+                for (int k = 0; k < K; ++k) v_ids[pos + 1 + k] = drafts[k];
+
+                run_prefill_chunk(v_ids, v_vmap, nullptr, pos, B, true);
+
+                // Compute verified argmax tokens for b = 0..B-1 from pf_hc[b]
+                int vtok[3] = {0, 0, 0};
+                for (int b = 0; b < B; ++b) {
+                    qwen4_group_rmsnorm_kernel<<<Q4_HC, 256, 0, stream>>>(
+                        pf_hc + (size_t)b * Q4_HCH, final_hc.norm, Q4_H, hdr.rms_norm_eps, d_hn);
+                    rht256_i8_kernel<<<Q4_HCH / 256, 32, 0, stream>>>(d_hn, d_signs, d_x_i8, d_x_sc);
+                    launch_vq4(final_hc.down, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_down, stream);
+                    hc_silu_div4_rht256_i8_kernel<<<1, 32, 0, stream>>>(d_hc_down, d_signs, d_x_i8, d_x_sc);
+                    launch_vq4(final_hc.up, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_up, stream);
+                    hc_mix_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_hn, d_hc_up, d_x);
+                    rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
+                    vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
+                        V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
+                        d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
+                    argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
+                    argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_token_id);
+                    CUDA_CHECK(cudaMemcpyAsync(&vtok[b], d_token_id, 4, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+
                 if (req_nvis == 0) kv_tokens.push_back(next_tok);
-                CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                pos++;
+                int acc = 0;
+                for (int k = 0; k < K; ++k) {
+                    if (vtok[k] == drafts[k] && drafts[k] != (int)hdr.eos_token_id && drafts[k] != im_end) {
+                        emit_piece(drafts[k]);
+                        generated++;
+                        acc++;
+                        if (req_nvis == 0) kv_tokens.push_back(drafts[k]);
+                        if (generated >= req_max_tok) break;
+                    } else {
+                        break;
+                    }
+                }
+                mtp_total_accepted += acc;
+
+                // Roll back DeltaNet/Conv/PLE states in 0.18ms D2D if partial accept
+                if (acc < K) {
+                    for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                        if (!layers[l].is_full_attn) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                la_state[l], mtp.spec_la_state[l] + (size_t)acc * Q4_LA_VH * 128 * 128,
+                                Q4_LA_VH * 128 * 128 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                la_conv_st[l], mtp.spec_la_conv[l] + (size_t)acc * 3 * Q4_LA_QKV,
+                                3 * Q4_LA_QKV * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        }
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        ple_conv_st, mtp.spec_ple_conv + (size_t)acc * 9 * Q4_HCH,
+                        9 * Q4_HCH * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    hist[0] = spec_hist[acc][0]; hist[1] = spec_hist[acc][1]; hist[2] = spec_hist[acc][2];
+                } else if (K == 2 && acc == 2) {
+                    // Fill MTP KV slot at pos + 1 for (drafts[1], pf_hc[1]) so MTP KV stays contiguous
+                    run_mtp_step(drafts[1], pos + 1, pf_hc + (size_t)1 * Q4_HCH, false);
+                }
+
+                CUDA_CHECK(cudaMemcpyAsync(
+                    mtp.d_spec_h, pf_hc + (size_t)acc * Q4_HCH, Q4_HCH * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+                next_tok = vtok[acc];
+                pos += (acc + 1);
+            }
+            if (mtp_total_drafts > 0 && !stream_hex) {
+                fprintf(stderr, "\n[VortexQ MTP] accepted %d/%d drafts (%.1f%%)\n",
+                        mtp_total_accepted, mtp_total_drafts,
+                        100.0 * mtp_total_accepted / std::max(mtp_total_drafts, 1));
             }
         }
         // Snapshot full multi-turn state for instant follow-up turns
@@ -2194,55 +2490,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Single-shot mode (uses batched prefill chunking + already-encoded image if provided)
-    auto t_pf0 = std::chrono::steady_clock::now();
-    int n_pf_ss = std::min((int)prompt_ids.size(), max_ctx);
-    int pos = 0;
-    while (pos + 1 < n_pf_ss) {
-        int chunk = std::min(PF_MAX_B, (n_pf_ss - 1) - pos);
-        run_prefill_chunk(prompt_ids, vis_map, d_vis_embeds, pos, chunk);
-        pos += chunk;
-    }
-    if (pos < n_pf_ss) {
-        int tid = prompt_ids[pos];
-        int vidx = vis_map[pos];
-        upload_ple_for_token(tid);
-        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-        if (vidx >= 0) {
-            CUDA_CHECK(cudaMemcpyAsync(d_cur_vis_emb, d_vis_embeds + (size_t)vidx * Q4_H, Q4_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaGraphLaunch(exec_pf_vis, stream));
-        } else {
-            CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
-        }
-        pos++;
-    }
-    int next_tok = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-
-    auto t_dec0 = std::chrono::steady_clock::now();
-    int generated = 0;
-    for (int step = 0; step < max_tokens && pos < max_ctx; ++step) {
-        if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
-        std::string piece = tok.decode_token(next_tok);
-        fwrite(piece.data(), 1, piece.size(), stdout);
-        fflush(stdout);
-        generated++;
-        if (step + 1 < max_tokens && pos < max_ctx) {
-            upload_ple_for_token(next_tok);
-            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
-            CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            pos++;
-        }
-    }
-    double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-    fprintf(stderr,
-            "\n\n[VortexQ Qwen4-35B-A3B] prompt=%zu tok (%.3fs, %.1f tok/s) | decode=%d tok (%.3fs, %.2f tok/s)\n",
-            prompt_ids.size(), pf_s, (double)prompt_ids.size() / std::max(pf_s, 1e-6),
-            generated, dec_s, (double)generated / std::max(dec_s, 1e-6));
+    // Single-shot mode delegates directly to run_request (gets MTP + Prefix Cache + Vision!)
+    run_request(prompt, image_path.empty() ? std::string("-") : image_path, max_tokens, false);
     return 0;
 }

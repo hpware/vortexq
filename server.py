@@ -618,6 +618,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--ngram", required=True)
     ap.add_argument("--vision", default="")
+    ap.add_argument("--mtp", default="")
     ap.add_argument("--alias", default="")
     ap.add_argument("--slots", type=int, default=2)
     ap.add_argument("--ctx", type=int, default=65536)
@@ -629,6 +630,8 @@ def main():
     cmd = [args.bin, args.model, args.ngram, "--slots", str(args.slots), "-c", str(args.ctx), "--daemon", "--raw"]
     if args.vision:
         cmd += ["--vision", args.vision]
+    if args.mtp:
+        cmd += ["--mtp", args.mtp]
 
     daemon = VortexQDaemon(cmd)
 

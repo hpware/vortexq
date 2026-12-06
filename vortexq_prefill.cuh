@@ -339,7 +339,8 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
 // grid=(Q4_LA_QKV / 256), block=256
 __global__ void la_conv1d_silu_batch_kernel(
     int B, const half* __restrict__ qkv_in_all, const float* __restrict__ conv_w,
-    float* __restrict__ conv_state, half* __restrict__ qkv_out_all) {
+    float* __restrict__ conv_state, half* __restrict__ qkv_out_all,
+    float* __restrict__ snap_conv = nullptr) {
     int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= Q4_LA_QKV) return;
     const float* w = conv_w + c * 4;
@@ -352,6 +353,12 @@ __global__ void la_conv1d_silu_batch_kernel(
         float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
         s0 = s1; s1 = s2; s2 = x;
         qkv_out_all[(size_t)b * Q4_LA_QKV + c] = __float2half(y / (1.0f + __expf(-y)));
+        if (snap_conv && b + 1 < B) {
+            float* sc = snap_conv + (size_t)b * 3 * Q4_LA_QKV;
+            sc[0 * Q4_LA_QKV + c] = s0;
+            sc[1 * Q4_LA_QKV + c] = s1;
+            sc[2 * Q4_LA_QKV + c] = s2;
+        }
     }
     conv_state[0 * Q4_LA_QKV + c] = s0;
     conv_state[1 * Q4_LA_QKV + c] = s1;
@@ -367,7 +374,8 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
     const float* __restrict__ a_all, const float* __restrict__ b_all,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     const float* __restrict__ norm_w, float eps,
-    float* __restrict__ state, half* __restrict__ out_all) {
+    float* __restrict__ state, half* __restrict__ out_all,
+    float* __restrict__ snap_state = nullptr) {
     int vh = blockIdx.x;
     int kh = vh >> 1;
     int dv = threadIdx.x;
@@ -435,11 +443,42 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
         float zv = __half2float(z[vh * 128 + dv]);
         float g = 1.0f / (1.0f + __expf(-zv));
         out_all[(size_t)b * Q4_LA_V + vh * 128 + dv] = __float2half(o_val * rms_inv * nw * g);
+        if (snap_state && b + 1 < B) {
+            float* ss = snap_state + (size_t)b * Q4_LA_VH * 128 * 128 + (size_t)vh * 128 * 128;
+            #pragma unroll 4
+            for (int dk = 0; dk < 128; ++dk) ss[dk * 128 + dv] = s_reg[dk];
+        }
         __syncthreads();
     }
 
     #pragma unroll 4
     for (int dk = 0; dk < 128; ++dk) S[dk * 128 + dv] = s_reg[dk];
+}
+
+// MTP input fusion: out_hc[s * Q4_H + i] = e_proj[i] + h_proj[s * Q4_H + i] (s=0..3)
+__global__ void mtp_fuse_add_kernel(
+    const half* __restrict__ e_proj, const half* __restrict__ h_proj, half* __restrict__ out_hc) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= Q4_H) return;
+    float ep = __half2float(e_proj[i]);
+    #pragma unroll
+    for (int s = 0; s < Q4_HC; ++s) {
+        out_hc[s * Q4_H + i] = __float2half(ep + __half2float(h_proj[s * Q4_H + i]));
+    }
+}
+
+// Single-stream (1 + w) RMSNorm for MTP embedding [Q4_H]
+__global__ void mtp_rmsnorm_1p_kernel(
+    const half* __restrict__ x, const float* __restrict__ w, int D, float eps, half* __restrict__ out) {
+    int tid = threadIdx.x;
+    __shared__ float red[8];
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += 256) { float v = __half2float(x[i]); ss = fmaf(v, v, ss); }
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    float inv = rsqrtf((red[0]+red[1]+red[2]+red[3]+red[4]+red[5]+red[6]+red[7]) / (float)D + eps);
+    for (int i = tid; i < D; i += 256) out[i] = __float2half(__half2float(x[i]) * inv * (1.0f + w[i]));
 }
 
 // Grouped MoE VQ4 dp4a GEMM (RCO high-precision down_proj / sensitive layers)
