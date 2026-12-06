@@ -510,6 +510,46 @@ def format_openai_prompt(messages: list[dict], tools: list[dict] | None = None, 
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
+
+
+def _parse_single_tool_payload(payload: str) -> dict | None:
+    payload = payload.strip()
+    if not payload:
+        return None
+    # 1. JSON format: {"name": ..., "arguments": ...}
+    if payload.startswith("{"):
+        try:
+            obj = json.loads(payload)
+            name = obj.get("name", "")
+            args_val = obj.get("arguments", {})
+            args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
+            if name:
+                return {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                }
+        except Exception:
+            pass
+    # 2. Qwen XML format: <function=name><parameter=k>v</parameter></function>
+    fm = _XML_FUNC_RE.search(payload)
+    if fm:
+        name = fm.group(1).strip()
+        args = {}
+        for pm in _XML_PARAM_RE.finditer(fm.group(2)):
+            k, v = pm.group(1).strip(), pm.group(2).strip()
+            try:
+                args[k] = json.loads(v)
+            except Exception:
+                args[k] = v
+        return {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        }
+    return None
 
 
 def parse_qwen_response(raw_text: str) -> tuple[str, str, list[dict]]:
@@ -525,23 +565,50 @@ def parse_qwen_response(raw_text: str) -> tuple[str, str, list[dict]]:
         rest = ""
 
     tool_calls = []
+    # Pass 1: Standard closed <tool_call>...</tool_call> blocks
     for tm in _TOOL_CALL_RE.finditer(rest):
-        payload = tm.group(1).strip()
-        try:
-            obj = json.loads(payload)
-            name = obj.get("name", "")
-            args_val = obj.get("arguments", {})
-            args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
-            if name:
-                tool_calls.append({
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
-                    "type": "function",
-                    "function": {"name": name, "arguments": args_str},
-                })
-        except Exception:
-            pass
+        tc = _parse_single_tool_payload(tm.group(1))
+        if tc:
+            tool_calls.append(tc)
     if tool_calls:
         rest = _TOOL_CALL_RE.sub("", rest).strip()
+    elif "<tool_call>" in rest:
+        # Pass 2: Fallback for unclosed <tool_call>\n{...} JSON objects (e.g. if model omits </tool_call>)
+        dec = json.JSONDecoder()
+        seen = set()
+        cleaned_parts = []
+        pos = 0
+        while True:
+            idx = rest.find("<tool_call>", pos)
+            if idx < 0:
+                cleaned_parts.append(rest[pos:])
+                break
+            cleaned_parts.append(rest[pos:idx])
+            after = idx + len("<tool_call>")
+            while after < len(rest) and rest[after] in " \t\r\n":
+                after += 1
+            if after < len(rest) and rest[after] == "{":
+                try:
+                    obj, end_idx = dec.raw_decode(rest, after)
+                    name = obj.get("name", "") if isinstance(obj, dict) else ""
+                    if name:
+                        args_val = obj.get("arguments", {})
+                        args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
+                        key = (name, args_str)
+                        if key not in seen:
+                            seen.add(key)
+                            tool_calls.append({
+                                "id": f"call_{uuid.uuid4().hex[:12]}",
+                                "type": "function",
+                                "function": {"name": name, "arguments": args_str},
+                            })
+                        pos = end_idx
+                        continue
+                except Exception:
+                    pass
+            pos = after
+        if tool_calls:
+            rest = "".join(cleaned_parts).strip()
     return reasoning, rest, tool_calls
 
 
