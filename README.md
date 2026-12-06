@@ -8,12 +8,14 @@
 
 | Model | Original Size | VortexQ Footprint | GPU VRAM | Prefill | Decode | Engine Binary |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Qwen/Qwen4-35B-A3B`** *(2026 MoE)* | 70 GB BF16 (+41 GB PLE) | **7.50 GiB** `.vxq` + 10.13 GiB host INT4 N-gram | **7.88 GiB** *(ctx=4096)* | **104.3 tok/s** | **69.02 tok/s** | `vortexq_qwen4` (1.4 MB) |
+| **`Qwen/Qwen4-35B-A3B` (Vision + 2×64K)** | 70 GB BF16 (+41 GB PLE) | **7.50 GiB** `.vxq` + **430 MiB** `.vxv` + 10.13 GiB host INT4 | **9.00 GiB** *(2×64K INT4 KV + ViT)* | **106.6 tok/s** | **64.38 tok/s** | `vortexq_qwen4` (1.6 MB) |
+| **`Qwen/Qwen4-35B-A3B` (Text)** | 70 GB BF16 (+41 GB PLE) | **7.50 GiB** `.vxq` + 10.13 GiB host INT4 N-gram | **7.88 GiB** *(ctx=4096)* | **104.3 tok/s** | **69.02 tok/s** | `vortexq_qwen4` (1.6 MB) |
 | **`Qwen/Qwen2.5-32B-Instruct`** *(Dense)* | 65.5 GB BF16 | **6.58 GiB** `.vxq` (9.95×) | **8.49 GiB** *(16K 3-bit KV)* | **33.5 tok/s** | **30.87 tok/s** | `vortexq` (1.3 MB) |
 
 Pre-compressed checkpoints on HuggingFace:
-- **Qwen4-35B-A3B:** [`yuanhau/Qwen4-35B-A3B-VortexQ`](https://huggingface.co/yuanhau/Qwen4-35B-A3B-VortexQ)
-- **Qwen2.5-32B-Instruct:** [`yuanhau/Qwen2.5-32B-Instruct-VortexQ`](https://huggingface.co/yuanhau/Qwen2.5-32B-Instruct-VortexQ)
+- **Qwen4-35B-A3B (Multimodal):** [`yuanhau/Qwen4-35B-A3B-VortexQ`](https://huggingface.co/yuanhau/Qwen4-35B-A3B-VortexQ)
+- **Qwen4-35B-A3B Uncensored (Multimodal):** [`yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ`](https://huggingface.co/yuanhau/Qwen4-35B-A3B-Uncensored-VortexQ)
+- **Qwen2.5-32B-Instruct (Dense):** [`yuanhau/Qwen2.5-32B-Instruct-VortexQ`](https://huggingface.co/yuanhau/Qwen2.5-32B-Instruct-VortexQ)
 
 ## How VortexQ Works
 
@@ -35,15 +37,16 @@ make ARCH=sm_86
 
 ## Run
 
-### Qwen4-35B-A3B (MoE)
+### Qwen4-35B-A3B (Multimodal Vision + 2×64K INT4 KV)
 
 ```bash
-# Download pre-compressed weights from HuggingFace
+# Download pre-compressed weights + INT8 vision encoder from HuggingFace
 hf download yuanhau/Qwen4-35B-A3B-VortexQ --local-dir ./models
 
-# Run standalone CUDA engine (69 tok/s @ 7.88 GiB VRAM on RTX 3060)
+# Run with Vision + TWO 64K context slots (9.00 GiB VRAM, 64+ tok/s on RTX 3060)
 ./vortexq_qwen4 ./models/Qwen4-35B-A3B-vxq2-turbo.vxq ./models/Qwen4-35B-A3B-ngram.int4 \
-  -c 4096 -n 256 -p "Explain how a Mixture-of-Experts language model works in 3 concise sentences."
+  --vision ./models/Qwen4-35B-A3B-vision.vxv --image photo.jpg \
+  --slots 2 -c 65536 -n 256 -p "Describe what you see in this image."
 ```
 
 ### Qwen2.5-32B-Instruct (Dense)

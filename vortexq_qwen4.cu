@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "vortexq_vision.cuh"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -641,10 +642,23 @@ __global__ void split_q_gate_kernel(const half* __restrict__ qg, half* __restric
     gate[h * 256 + d] = qg[h * 512 + 256 + d];
 }
 
-// Partial RoPE (rotary_dim=64) on Q[16, 256] & K[2, 256], then store K, V into FP16 KV cache
-__global__ void qwen4_rope_kv_store_kernel(
+// Repeat a 2048-dim vision embedding 4x across HyperConnection streams -> d_hc[8192]
+__global__ void vision_embed_hc4_kernel(const half* __restrict__ vis_emb, half* __restrict__ out_hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= Q4_H) return;
+    half v = vis_emb[i];
+    out_hc[0 * Q4_H + i] = v;
+    out_hc[1 * Q4_H + i] = v;
+    out_hc[2 * Q4_H + i] = v;
+    out_hc[3 * Q4_H + i] = v;
+}
+
+// Partial RoPE (rotary_dim=64) on Q[16, 256] & K[2, 256], then quantize & store K, V into INT4 KV cache
+// Each 256-dim vector -> 128 packed uint8 bytes (2 nibbles/byte) + 1 fp16 scale (3.94x smaller than FP16!)
+__global__ void qwen4_rope_kv_store_i4_kernel(
     half* __restrict__ q, half* __restrict__ k, const half* __restrict__ v,
-    half* __restrict__ k_cache, half* __restrict__ v_cache,
+    uint8_t* __restrict__ k_q_cache, half* __restrict__ k_s_cache,
+    uint8_t* __restrict__ v_q_cache, half* __restrict__ v_s_cache,
     const int* __restrict__ d_pos, float rope_theta) {
     int pos = *d_pos;
     int h = blockIdx.x, d = threadIdx.x;  // blockIdx.x: 0..15 Q, 16..17 KV; d: 0..255
@@ -660,21 +674,52 @@ __global__ void qwen4_rope_kv_store_kernel(
     __syncthreads();
     if (h >= Q4_SA_NH) {
         int kvh = h - Q4_SA_NH;
-        size_t slot = ((size_t)pos * Q4_SA_NKV + kvh) * 256 + d;
-        k_cache[slot] = k[kvh * 256 + d];
-        v_cache[slot] = v[kvh * 256 + d];
+        int warp = d >> 5, lane = d & 31;
+        __shared__ float s_k[256], s_v[256], red_k[8], red_v[8];
+        float kv = __half2float(k[kvh * 256 + d]);
+        float vv = __half2float(v[kvh * 256 + d]);
+        s_k[d] = kv; s_v[d] = vv;
+        float mk = fabsf(kv), mv = fabsf(vv);
+        for (int m = 16; m > 0; m >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, m));
+            mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, m));
+        }
+        if (lane == 0) { red_k[warp] = mk; red_v[warp] = mv; }
+        __syncthreads();
+        float k_max = fmaxf(fmaxf(fmaxf(red_k[0], red_k[1]), fmaxf(red_k[2], red_k[3])),
+                            fmaxf(fmaxf(red_k[4], red_k[5]), fmaxf(red_k[6], red_k[7])));
+        float v_max = fmaxf(fmaxf(fmaxf(red_v[0], red_v[1]), fmaxf(red_v[2], red_v[3])),
+                            fmaxf(fmaxf(red_v[4], red_v[5]), fmaxf(red_v[6], red_v[7])));
+        float ks = fmaxf(k_max, 1e-6f) / 7.5f;
+        float vs = fmaxf(v_max, 1e-6f) / 7.5f;
+        size_t vec_idx = (size_t)pos * Q4_SA_NKV + kvh;
+        if (d == 0) {
+            k_s_cache[vec_idx] = __float2half(ks);
+            v_s_cache[vec_idx] = __float2half(vs);
+        }
+        if (d < 128) {
+            float inv_ks = 1.0f / ks, inv_vs = 1.0f / vs;
+            int k0 = max(0, min(15, __float2int_rn(s_k[2 * d] * inv_ks + 7.5f)));
+            int k1 = max(0, min(15, __float2int_rn(s_k[2 * d + 1] * inv_ks + 7.5f)));
+            int v0 = max(0, min(15, __float2int_rn(s_v[2 * d] * inv_vs + 7.5f)));
+            int v1 = max(0, min(15, __float2int_rn(s_v[2 * d + 1] * inv_vs + 7.5f)));
+            k_q_cache[vec_idx * 128 + d] = (uint8_t)(k0 | (k1 << 4));
+            v_q_cache[vec_idx * 128 + d] = (uint8_t)(v0 | (v1 << 4));
+        }
     }
 }
 
-// Full Attention with sigmoid output gate: grid=(16), block=(256)
-__global__ void qwen4_full_attn_kernel(
+// Full Attention with INT4 KV cache + sigmoid output gate: grid=(16), block=(256)
+__global__ void qwen4_full_attn_i4_kernel(
     const half* __restrict__ q, const half* __restrict__ gate,
-    const half* __restrict__ k_cache, const half* __restrict__ v_cache,
+    const uint8_t* __restrict__ k_q_cache, const half* __restrict__ k_s_cache,
+    const uint8_t* __restrict__ v_q_cache, const half* __restrict__ v_s_cache,
     const int* __restrict__ d_pos, half* __restrict__ out) {
     int seq_len = (*d_pos) + 1;
     int h = blockIdx.x, d = threadIdx.x;
     int kvh = h / (Q4_SA_NH / Q4_SA_NKV);
     int warp = d >> 5, lane = d & 31;
+    int byte_i = d >> 1, shift = (d & 1) << 2;
     __shared__ float warp_red[8];
 
     float qd = __half2float(q[h * 256 + d]);
@@ -682,8 +727,11 @@ __global__ void qwen4_full_attn_kernel(
     float m_max = -1e30f, l_sum = 0.0f, acc = 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
-        size_t slot = ((size_t)t * Q4_SA_NKV + kvh) * 256 + d;
-        float prod = qd * __half2float(__ldg(k_cache + slot));
+        size_t vec_idx = (size_t)t * Q4_SA_NKV + kvh;
+        uint8_t kb = __ldg(k_q_cache + vec_idx * 128 + byte_i);
+        float ks = __half2float(__ldg(k_s_cache + vec_idx));
+        float kval = ((float)((kb >> shift) & 0xF) - 7.5f) * ks;
+        float prod = qd * kval;
         for (int m = 16; m > 0; m >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, m);
         if (lane == 0) warp_red[warp] = prod;
         __syncthreads();
@@ -693,7 +741,10 @@ __global__ void qwen4_full_attn_kernel(
         float nm = fmaxf(m_max, sc);
         float alpha = __expf(m_max - nm);
         float p = __expf(sc - nm);
-        acc = acc * alpha + p * __half2float(__ldg(v_cache + slot));
+        uint8_t vb = __ldg(v_q_cache + vec_idx * 128 + byte_i);
+        float vs = __half2float(__ldg(v_s_cache + vec_idx));
+        float vval = ((float)((vb >> shift) & 0xF) - 7.5f) * vs;
+        acc = acc * alpha + p * vval;
         l_sum = l_sum * alpha + p;
         m_max = nm;
     }
@@ -1059,13 +1110,14 @@ static void launch_vq4(
 // ============================================================================
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <model.vxq> <ngram.int4> [-p prompt] [-n max_tokens] [-c max_ctx]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <model.vxq> <ngram.int4> [-p prompt] [-n max_tokens] [-c max_ctx] [--slots N] [--vision model.vxv] [--image img.jpg] [--max-edge 512]\n", argv[0]);
         return 1;
     }
     std::string model_path = argv[1];
     std::string ngram_path = argv[2];
     std::string prompt = "Explain in 3 concise sentences how a 35-billion-parameter MoE model runs on a 12GB GPU.";
-    int max_tokens = 128, max_ctx = 4096;
+    std::string vision_path, image_path;
+    int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512;
     bool raw_prompt = false;
 
     for (int i = 3; i < argc; ++i) {
@@ -1073,6 +1125,10 @@ int main(int argc, char** argv) {
         if (a == "-p" && i + 1 < argc) prompt = argv[++i];
         else if (a == "-n" && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (a == "-c" && i + 1 < argc) max_ctx = atoi(argv[++i]);
+        else if (a == "--slots" && i + 1 < argc) num_slots = std::max(1, atoi(argv[++i]));
+        else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
+        else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
         else if (a == "--raw") raw_prompt = true;
     }
 
@@ -1197,24 +1253,38 @@ int main(int argc, char** argv) {
         lw.moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
     }
 
-    // Allocate recurrent DeltaNet states (30 layers) + FP16 KV caches (10 layers) + PLE conv state
+    // Load optional INT8 Vision Encoder (.vxv, ~430 MiB VRAM)
+    VortexQVision vision;
+    if (!vision_path.empty()) {
+        if (!vision.load(vision_path)) return 1;
+    }
+
+    // Allocate recurrent DeltaNet states (30 layers x num_slots) + INT4 KV caches (10 layers x num_slots x max_ctx) + PLE conv state
     std::vector<float*> la_state(hdr.num_layers, nullptr), la_conv_st(hdr.num_layers, nullptr);
-    std::vector<half*> sa_k_cache(hdr.num_layers, nullptr), sa_v_cache(hdr.num_layers, nullptr);
+    std::vector<uint8_t*> sa_k_q(hdr.num_layers, nullptr), sa_v_q(hdr.num_layers, nullptr);
+    std::vector<half*> sa_k_s(hdr.num_layers, nullptr), sa_v_s(hdr.num_layers, nullptr);
     for (uint32_t l = 0; l < hdr.num_layers; ++l) {
         if (!layers[l].is_full_attn) {
-            CUDA_CHECK(cudaMalloc(&la_state[l], Q4_LA_VH * 128 * 128 * sizeof(float)));
-            CUDA_CHECK(cudaMemset(la_state[l], 0, Q4_LA_VH * 128 * 128 * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&la_conv_st[l], 3 * Q4_LA_QKV * sizeof(float)));
-            CUDA_CHECK(cudaMemset(la_conv_st[l], 0, 3 * Q4_LA_QKV * sizeof(float)));
+            size_t st_sz = (size_t)num_slots * Q4_LA_VH * 128 * 128 * sizeof(float);
+            size_t cv_sz = (size_t)num_slots * 3 * Q4_LA_QKV * sizeof(float);
+            CUDA_CHECK(cudaMalloc(&la_state[l], st_sz));
+            CUDA_CHECK(cudaMemset(la_state[l], 0, st_sz));
+            CUDA_CHECK(cudaMalloc(&la_conv_st[l], cv_sz));
+            CUDA_CHECK(cudaMemset(la_conv_st[l], 0, cv_sz));
         } else {
-            size_t kv_sz = (size_t)max_ctx * Q4_SA_NKV * Q4_SA_D * sizeof(half);
-            CUDA_CHECK(cudaMalloc(&sa_k_cache[l], kv_sz));
-            CUDA_CHECK(cudaMalloc(&sa_v_cache[l], kv_sz));
+            size_t kv_q_sz = (size_t)num_slots * max_ctx * Q4_SA_NKV * (Q4_SA_D / 2);
+            size_t kv_s_sz = (size_t)num_slots * max_ctx * Q4_SA_NKV * sizeof(half);
+            CUDA_CHECK(cudaMalloc(&sa_k_q[l], kv_q_sz));
+            CUDA_CHECK(cudaMalloc(&sa_v_q[l], kv_q_sz));
+            CUDA_CHECK(cudaMalloc(&sa_k_s[l], kv_s_sz));
+            CUDA_CHECK(cudaMalloc(&sa_v_s[l], kv_s_sz));
         }
     }
     float* ple_conv_st = nullptr;
-    CUDA_CHECK(cudaMalloc(&ple_conv_st, 9 * Q4_HCH * sizeof(float)));
-    CUDA_CHECK(cudaMemset(ple_conv_st, 0, 9 * Q4_HCH * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&ple_conv_st, (size_t)num_slots * 9 * Q4_HCH * sizeof(float)));
+    CUDA_CHECK(cudaMemset(ple_conv_st, 0, (size_t)num_slots * 9 * Q4_HCH * sizeof(float)));
+    half* d_cur_vis_emb = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_cur_vis_emb, Q4_H * sizeof(half)));
 
     // Scratch buffers
     int V = (int)hdr.vocab_size;
@@ -1272,21 +1342,53 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaDeviceSynchronize());
     size_t free_b = 0, total_b = 0; cudaMemGetInfo(&free_b, &total_b);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (ctx=%d)\n",
+    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (slots=%d x ctx=%d INT4 KV%s)\n",
             load_s, (double)(total_b - free_b) / (1024.0*1024.0*1024.0),
-            (double)total_b / (1024.0*1024.0*1024.0), max_ctx);
+            (double)total_b / (1024.0*1024.0*1024.0), num_slots, max_ctx,
+            vision.loaded ? " + Vision" : "");
 
-    // Format prompt (Qwen ChatML)
+    // Optional image encoding
+    half* d_vis_embeds = nullptr;
+    int num_vis_tokens = 0;
+    if (!image_path.empty()) {
+        if (!vision.loaded) {
+            fprintf(stderr, "Error: --image requires --vision <file.vxv>\n");
+            return 1;
+        }
+        auto t_v0 = std::chrono::steady_clock::now();
+        if (!vision.encode_image(image_path, max_edge, &d_vis_embeds, &num_vis_tokens, stream)) return 1;
+        double v_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_v0).count() * 1000.0;
+        fprintf(stderr, "[VortexQ Vision] Forward pass: %.1f ms\n", v_ms);
+    }
+
+    // Format prompt (Qwen4 ChatML + optional vision tokens)
     std::vector<int> prompt_ids;
+    std::vector<int> vis_map;  // -1 for text token, >=0 for index into d_vis_embeds
     int im_start = tok.special_id("<|im_start|>");
     int im_end = tok.special_id("<|im_end|>");
+    int vis_start = 248053, vis_end = 248054, img_pad = 248056;
+    auto push_tok = [&](int id, int vidx = -1) { prompt_ids.push_back(id); vis_map.push_back(vidx); };
+    auto push_str = [&](const std::string& s) {
+        auto v = tok.encode(s);
+        for (int id : v) push_tok(id, -1);
+    };
     if (!raw_prompt && im_start >= 0 && im_end >= 0) {
-        auto push_str = [&](const std::string& s) { auto v = tok.encode(s); prompt_ids.insert(prompt_ids.end(), v.begin(), v.end()); };
-        prompt_ids.push_back(im_start); push_str("system\nYou are a helpful, concise assistant."); prompt_ids.push_back(im_end); push_str("\n");
-        prompt_ids.push_back(im_start); push_str("user\n" + prompt); prompt_ids.push_back(im_end); push_str("\n");
-        prompt_ids.push_back(im_start); push_str("assistant\n");
+        push_tok(im_start); push_str("system\nYou are a helpful, concise assistant."); push_tok(im_end); push_str("\n");
+        push_tok(im_start); push_str("user\n");
+        if (num_vis_tokens > 0) {
+            push_tok(vis_start);
+            for (int v = 0; v < num_vis_tokens; ++v) push_tok(img_pad, v);
+            push_tok(vis_end);
+        }
+        push_str(prompt); push_tok(im_end); push_str("\n");
+        push_tok(im_start); push_str("assistant\n");
     } else {
-        prompt_ids = tok.encode(prompt);
+        if (num_vis_tokens > 0) {
+            push_tok(vis_start);
+            for (int v = 0; v < num_vis_tokens; ++v) push_tok(img_pad, v);
+            push_tok(vis_end);
+        }
+        push_str(prompt);
     }
 
     // Host helper: decode 16 INT4 n-gram rows for current token into pinned buffer -> GPU d_ple_emb[2048]
@@ -1332,9 +1434,13 @@ int main(int argc, char** argv) {
         if (compute_inj) hc_inject_weights_kernel<<<Q4_HC, 256, 0, stream>>>(d_hn, hc.inj, d_inj);
     };
 
-    auto emit_forward = [&](bool need_logits) {
-        embed_vq2_hc4_kernel<<<Q4_H / 256, 32, 0, stream>>>(
-            d_token_id, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, d_hc);
+    auto emit_forward = [&](bool need_logits, bool use_vis_emb) {
+        if (use_vis_emb) {
+            vision_embed_hc4_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_cur_vis_emb, d_hc);
+        } else {
+            embed_vq2_hc4_kernel<<<Q4_H / 256, 32, 0, stream>>>(
+                d_token_id, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, d_hc);
+        }
 
         for (uint32_t l = 0; l < hdr.num_layers; ++l) {
             const auto& lw = layers[l];
@@ -1372,10 +1478,10 @@ int main(int argc, char** argv) {
                 split_q_gate_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_qg, d_sa_q, d_sa_g);
                 qwen4_head_rmsnorm_kernel<<<Q4_SA_NH, 256, 0, stream>>>(d_sa_q, lw.sa_q_norm, 256, hdr.rms_norm_eps);
                 qwen4_head_rmsnorm_kernel<<<Q4_SA_NKV, 256, 0, stream>>>(d_sa_k, lw.sa_k_norm, 256, hdr.rms_norm_eps);
-                qwen4_rope_kv_store_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
-                    d_sa_q, d_sa_k, d_sa_v, sa_k_cache[l], sa_v_cache[l], d_pos, hdr.rope_theta);
-                qwen4_full_attn_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
-                    d_sa_q, d_sa_g, sa_k_cache[l], sa_v_cache[l], d_pos, d_sa_o);
+                qwen4_rope_kv_store_i4_kernel<<<Q4_SA_NH + Q4_SA_NKV, 256, 0, stream>>>(
+                    d_sa_q, d_sa_k, d_sa_v, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], d_pos, hdr.rope_theta);
+                qwen4_full_attn_i4_kernel<<<Q4_SA_NH, 256, 0, stream>>>(
+                    d_sa_q, d_sa_g, sa_k_q[l], sa_k_s[l], sa_v_q[l], sa_v_s[l], d_pos, d_sa_o);
                 rht256_i8_kernel<<<(Q4_SA_NH * 256) / 256, 32, 0, stream>>>(d_sa_o, d_signs, d_x_i8, d_x_sc);
                 launch_vq4(lw.sa_wo, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_y, stream);
             }
@@ -1441,15 +1547,20 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpyAsync(d_pos, &zero, 4, cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    cudaGraph_t g_pf = nullptr, g_dec = nullptr;
-    cudaGraphExec_t exec_pf = nullptr, exec_dec = nullptr;
+    cudaGraph_t g_pf = nullptr, g_pf_vis = nullptr, g_dec = nullptr;
+    cudaGraphExec_t exec_pf = nullptr, exec_pf_vis = nullptr, exec_dec = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    emit_forward(false);
+    emit_forward(false, false);
     CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf));
     CUDA_CHECK(cudaGraphInstantiate(&exec_pf, g_pf, 0));
 
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    emit_forward(true);
+    emit_forward(false, true);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf_vis));
+    CUDA_CHECK(cudaGraphInstantiate(&exec_pf_vis, g_pf_vis, 0));
+
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    emit_forward(true, false);
     CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec));
     CUDA_CHECK(cudaGraphInstantiate(&exec_dec, g_dec, 0));
 
@@ -1458,10 +1569,16 @@ int main(int argc, char** argv) {
     int pos = 0;
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
         int tid = prompt_ids[i];
+        int vidx = vis_map[i];
         upload_ple_for_token(tid);
-        CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaGraphLaunch((i + 1 == prompt_ids.size()) ? exec_dec : exec_pf, stream));
+        if (vidx >= 0) {
+            CUDA_CHECK(cudaMemcpyAsync(d_cur_vis_emb, d_vis_embeds + (size_t)vidx * Q4_H, Q4_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaGraphLaunch(exec_pf_vis, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaGraphLaunch((i + 1 == prompt_ids.size()) ? exec_dec : exec_pf, stream));
+        }
         pos++;
     }
     int next_tok = 0;
