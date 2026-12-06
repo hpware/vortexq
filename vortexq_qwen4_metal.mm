@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -134,6 +135,55 @@ static std::vector<TensorMeta> parse_tensor_dir(const char* p, size_t len) {
     return out;
 }
 
+static std::vector<TensorMeta> parse_tensor_dir_json(const char* data, size_t len) {
+    std::string s(data, len);
+    std::vector<TensorMeta> out;
+    size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t' || s[i] == ',')) i++;
+    };
+    auto parse_str = [&]() -> std::string {
+        skip_ws();
+        if (i >= s.size() || s[i] != '"') return "";
+        i++;
+        std::string r;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] == '\\' && i + 1 < s.size()) i++;
+            r.push_back(s[i++]);
+        }
+        if (i < s.size()) i++;
+        return r;
+    };
+    auto parse_u64 = [&]() -> uint64_t {
+        skip_ws();
+        uint64_t v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
+        return v;
+    };
+    while (i < s.size()) {
+        if (s[i] == '{') {
+            i++;
+            TensorMeta m{};
+            while (i < s.size() && s[i] != '}') {
+                std::string k = parse_str();
+                skip_ws();
+                if (i < s.size() && s[i] == ':') i++;
+                skip_ws();
+                if (k == "name") m.name = parse_str();
+                else if (k == "qtype") m.qtype = (uint32_t)parse_u64();
+                else if (k == "rows") m.rows = (uint32_t)parse_u64();
+                else if (k == "cols") m.cols = (uint32_t)parse_u64();
+                else if (k == "offset") m.offset = parse_u64();
+                else if (k == "nbytes") m.nbytes = parse_u64();
+                skip_ws();
+            }
+            if (i < s.size() && s[i] == '}') i++;
+            if (!m.name.empty()) out.push_back(std::move(m));
+        } else i++;
+    }
+    return out;
+}
+
 // ============================================================================
 // Minimal Byte-Level BPE Tokenizer (embedded in .vxq)
 // ============================================================================
@@ -191,10 +241,10 @@ struct BPETokenizer {
         return (it == tok_to_id.end()) ? -1 : it->second;
     }
 
-    std::vector<int> encode(const std::string& text) const {
+    std::vector<int> encode_piece(const std::string& piece) const {
         std::vector<int> ids;
-        ids.reserve(text.size());
-        for (unsigned char b : text) {
+        ids.reserve(piece.size());
+        for (unsigned char b : piece) {
             auto it = tok_to_id.find(byte_to_utf8[b]);
             if (it != tok_to_id.end()) ids.push_back(it->second);
         }
@@ -214,6 +264,33 @@ struct BPETokenizer {
             ids.erase(ids.begin() + best_pos + 1);
         }
         return ids;
+    }
+
+    std::vector<int> encode(const std::string& text) const {
+        std::vector<int> out;
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t j = i;
+            if (text[j] == '\n' || text[j] == '\r') {
+                while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
+            } else {
+                if (text[j] == ' ') j++;
+                if (j < text.size() && std::isalpha((unsigned char)text[j])) {
+                    while (j < text.size() && std::isalpha((unsigned char)text[j])) j++;
+                } else if (j < text.size() && std::isdigit((unsigned char)text[j])) {
+                    j++;
+                } else if (j < text.size()) {
+                    unsigned char c = (unsigned char)text[j];
+                    int step = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+                    j = std::min(text.size(), j + (size_t)step);
+                }
+            }
+            if (j == i) j++;
+            auto sub = encode_piece(text.substr(i, j - i));
+            out.insert(out.end(), sub.begin(), sub.end());
+            i = j;
+        }
+        return out;
     }
 
     std::string decode_token(int id) const {
@@ -257,9 +334,9 @@ static QMatSlice make_qmat_slice(const TensorMeta& m) {
     } else if (q.qtype == TYPE_VQ4) {
         size_t i_bytes = (size_t)q.rows * (q.cols / 4);
         q.s0_off = m.offset;
-        q.i0_off = m.offset + s_bytes;
-        q.s1_off = q.i0_off + i_bytes;
-        q.i1_off = q.s1_off + s_bytes;
+        q.s1_off = q.s0_off + s_bytes;
+        q.i0_off = q.s1_off + s_bytes;
+        q.i1_off = q.i0_off + i_bytes;
     } else if (q.qtype == TYPE_VQ15) {
         size_t b_bytes = (size_t)q.rows * (q.cols / 8);
         q.s0_off = m.offset;
@@ -684,7 +761,7 @@ int main(int argc, char** argv) {
         uint64_t signs_off = hdr.codebook_offset + 2048;
 
         uint64_t dir_len = 0; memcpy(&dir_len, mapped + hdr.dir_offset, 8);
-        auto metas = parse_tensor_dir((const char*)(mapped + hdr.dir_offset + 8), (size_t)dir_len);
+        auto metas = parse_tensor_dir_json((const char*)(mapped + hdr.dir_offset + 8), (size_t)dir_len);
         std::unordered_map<std::string, TensorMeta> tmap;
         for (auto& m : metas) tmap[m.name] = m;
 
