@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.vxq
+*.int4
+vortexq
+vortexq_qwen4
+.DS_Store
