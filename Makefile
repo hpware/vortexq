@@ -2,7 +2,10 @@ NVCC ?= nvcc
 ARCH ?= sm_86
 NVCC_FLAGS = -O3 -use_fast_math -arch=$(ARCH) -std=c++17
 
-.PHONY: all dense qwen4 clean
+CLANGXX ?= clang++
+MACOS_FLAGS = -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation
+
+.PHONY: all dense qwen4 macos clean
 
 all: vortexq vortexq_qwen4
 
@@ -12,8 +15,18 @@ qwen4: vortexq_qwen4
 vortexq: vortexq.cu
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
-vortexq_qwen4: vortexq_qwen4.cu
+vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
+macos: vortexq_qwen4_metal vortexq_qwen4.metallib
+
+vortexq_qwen4_metal: vortexq_qwen4_metal.mm
+	$(CLANGXX) $(MACOS_FLAGS) $< -o $@
+
+vortexq_qwen4.metallib: vortexq_qwen4.metal
+	xcrun -sdk macosx metal -O2 -ffast-math -c $< -o vortexq_qwen4.air
+	xcrun -sdk macosx metallib vortexq_qwen4.air -o $@
+	rm -f vortexq_qwen4.air
+
 clean:
-	rm -f vortexq vortexq_qwen4
+	rm -f vortexq vortexq_qwen4 vortexq_qwen4_metal vortexq_qwen4.metallib vortexq_qwen4.air

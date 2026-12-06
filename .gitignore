@@ -2,7 +2,11 @@ __pycache__/
 *.pyc
 *.pyo
 *.vxq
+*.vxv
 *.int4
 vortexq
 vortexq_qwen4
+vortexq_qwen4_metal
+vortexq_qwen4.metallib
+vortexq_qwen4.air
 .DS_Store

@@ -1,0 +1,27 @@
+name: Build macOS Apple Silicon (Metal)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile Metal shaders & Objective-C++ runner
+        run: |
+          make macos
+          file vortexq_qwen4_metal
+          ls -lh vortexq_qwen4_metal vortexq_qwen4.metallib
+
+      - name: Upload macOS Apple Silicon binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vortexq-qwen4-macos-arm64
+          path: |
+            vortexq_qwen4_metal
+            vortexq_qwen4.metallib
+            vortexq_qwen4.metal

@@ -26,13 +26,41 @@ Pre-compressed checkpoints on HuggingFace:
 5. **Full Qwen4 Architecture Support (`vortexq_qwen4.cu`)** — 4-stream `HyperConnection`, Layer-1 `PLE` (host-mmap INT4 N-gram table at 0 MB GPU VRAM + dilated conv1d), 30 `GatedDeltaNet` linear-attention layers, 10 partial-RoPE `FullAttention` layers, and 256-expert top-8 `SparseMoeBlock`.
 6. **TurboQuant 3-Bit KV Cache (`vortexq.cu`)** — 2-bit PolarQuant Lloyd-Max + 1-bit unbiased QJL residual for long context in tiny VRAM.
 
+## Memory & Total RAM Breakdown (`Qwen4-35B-A3B`)
+
+| Component | Original BF16 | VortexQ Size | Where It Lives (NVIDIA CUDA) | Where It Lives (macOS Metal) |
+| :--- | :---: | :---: | :--- | :--- |
+| **35B MoE Text Backbone** (`.vxq`) | 70.00 GiB | **7.50 GiB** | GPU VRAM | Unified Memory (zero-copy `mmap`) |
+| **27-Layer Vision ViT** (`.vxv`) | 0.87 GiB | **0.42 GiB** | GPU VRAM | Unified Memory (zero-copy `mmap`) |
+| **2×64K INT4 KV Cache** (10 full-attn layers) | 2.50 GiB (FP16) | **0.63 GiB** | GPU VRAM | Unified Memory (private Metal) |
+| **2× GatedDeltaNet States** (30 linear layers) | 0.12 GiB | **0.12 GiB** | GPU VRAM | Unified Memory |
+| **Scratch + Runtime Overhead** | — | **0.33 GiB** | GPU VRAM | Unified Memory |
+| **Subtotal — Active GPU Memory** | **73.49 GiB** | **9.00 GiB** | **9.00 / 11.63 GiB VRAM** *(2.63 GiB free on RTX 3060)* | **~9.0 GiB wired GPU** |
+| **Layer-1 PLE N-gram Table** (`.int4`) | 41.00 GiB | **10.13 GiB** | Host Disk/Page-Cache `mmap` *(0 MB VRAM)* | Host Disk/Page-Cache `mmap` *(demand-paged)* |
+| **Total Disk / Virtual Footprint** | **114.49 GiB** | **19.13 GiB** | **9.00 GiB VRAM + ~0.2–10.1 GiB host page cache** | **Fits cleanly on 16 GB+ Apple Silicon Macs** *(OS pages cold N-gram rows on demand)* |
+
+> **Why it fits on 16 GB Macs & 12 GB GPUs:** Each token only touches **16 rows × 68 bytes = 1.09 KB** from the 10.13 GiB PLE N-gram file via OS `mmap`, so macOS/Linux only keeps hot pages in RAM while the active model + Vision + 2×64K contexts stay within **9.00 GiB**.
+
 ## Build
 
+### Linux / NVIDIA CUDA
 Requires only CUDA Toolkit (`nvcc` with C++17 support):
 
 ```bash
 # Default targets sm_86 (RTX 3060 / Ampere); override ARCH=sm_89, sm_90, etc.
 make ARCH=sm_86
+```
+
+### macOS Apple Silicon (Metal)
+Requires only Xcode Command Line Tools (`clang++` + `xcrun metal`, zero external dependencies):
+
+```bash
+make macos
+
+# Run Qwen4-35B-A3B with Vision + 2x64K INT4 KV on Apple Silicon:
+./vortexq_qwen4_metal ./models/Qwen4-35B-A3B-vxq2-turbo.vxq ./models/Qwen4-35B-A3B-ngram.int4 \
+  --vision ./models/Qwen4-35B-A3B-vision.vxv --image photo.jpg \
+  --slots 2 -c 65536 -n 256 -p "Describe what you see in this image."
 ```
 
 ## Run
