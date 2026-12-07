@@ -61,6 +61,13 @@ HTML_UI = r"""<!DOCTYPE html>
     background: var(--surface); border: 1px solid var(--border); padding: 4px 8px; border-radius: 999px;
   }
   .chip.ok { color: var(--green); border-color: rgba(34,197,94,0.35); }
+  .ctx-sel {
+    background: var(--surface); color: var(--green); border: 1px solid rgba(34,197,94,0.35);
+    border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 600;
+    font-family: ui-monospace, monospace; cursor: pointer; outline: none;
+  }
+  .ctx-sel:hover, .ctx-sel:focus { border-color: var(--accent); }
+  .ctx-sel:disabled { opacity: 0.5; cursor: wait; }
   .icon-btn {
     background: var(--surface); color: var(--muted); border: 1px solid var(--border);
     border-radius: 8px; padding: 5px 9px; font-size: 12px; cursor: pointer;
@@ -195,7 +202,16 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="hdr-right">
-      <span class="chip ok" id="ctx-chip">Vision + 128K</span>
+      <span class="chip ok" id="vis-chip" style="display:none">Vision</span>
+      <select class="ctx-sel" id="ctx-sel" onchange="onSwitchCtx(this)" title="Change KV cache context length">
+        <option value="1:8192">1×8K</option>
+        <option value="1:16384">1×16K</option>
+        <option value="1:32768">1×32K</option>
+        <option value="1:65536">1×64K</option>
+        <option value="2:65536">2×64K</option>
+        <option value="1:131072">1×128K</option>
+        <option value="1:262144">1×256K</option>
+      </select>
       <button class="icon-btn" onclick="clearChat()">Clear</button>
     </div>
   </header>
@@ -243,13 +259,27 @@ let pendingImgB64 = null, pendingImgUrl = null;
 const promptEl = document.getElementById('prompt');
 
 let currentModelFile = '';
+let currentCtxKey = '';
+
+function setCtxSelect(slots, ctx) {
+  const sel = document.getElementById('ctx-sel');
+  const key = `${slots}:${ctx}`;
+  currentCtxKey = key;
+  if (![...sel.options].some(o => o.value === key)) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = `${slots}×${Math.round(ctx / 1024)}K`;
+    sel.appendChild(opt);
+  }
+  sel.value = key;
+}
 
 async function refreshHealth() {
   try {
     const d = await fetch('/health').then(r => r.json());
     document.getElementById('vram-sub').textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
-    const k = Math.round(d.ctx / 1024);
-    document.getElementById('ctx-chip').textContent = `${d.vision ? 'Vision + ' : ''}${d.slots}×${k}K`;
+    document.getElementById('vis-chip').style.display = d.vision ? '' : 'none';
+    setCtxSelect(d.slots, d.ctx);
     document.getElementById('status-dot').classList.remove('busy');
   } catch {
     document.getElementById('vram-sub').textContent = 'Offline';
@@ -273,38 +303,53 @@ async function loadModels() {
   } catch {}
 }
 
-async function onSwitchModel(sel) {
-  const target = sel.value;
-  if (!target || target === currentModelFile) return;
+async function applyRuntimeConfig(payload, label) {
+  const modelSel = document.getElementById('model-sel');
+  const ctxSel = document.getElementById('ctx-sel');
   const btn = document.getElementById('send-btn');
   const dot = document.getElementById('status-dot');
   const sub = document.getElementById('vram-sub');
-  sel.disabled = true; btn.disabled = true;
+  modelSel.disabled = true; ctxSel.disabled = true; btn.disabled = true;
   dot.classList.add('busy');
-  sub.textContent = `Loading ${target.replace(/\.vxq$/i, '')}...`;
+  sub.textContent = `Reloading (${label})...`;
   try {
     const res = await fetch('/api/switch', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: target}),
+      body: JSON.stringify(payload),
     });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || 'Switch failed');
-    currentModelFile = d.file || target;
+    currentModelFile = d.file || currentModelFile;
+    if (d.slots && d.ctx) setCtxSelect(d.slots, d.ctx);
     sub.textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
     const chat = document.getElementById('chat');
     const pill = document.createElement('div');
     pill.className = 'sys-pill';
-    pill.textContent = `Switched to ${currentModelFile.replace(/\.vxq$/i, '')} (${d.vram_used_gib} GiB)`;
+    pill.textContent = `Switched to ${currentModelFile.replace(/\.vxq$/i, '')} · ${d.slots}×${Math.round(d.ctx / 1024)}K (${d.vram_used_gib} GiB)`;
     chat.appendChild(pill);
     chat.scrollTop = chat.scrollHeight;
   } catch (err) {
-    sub.textContent = `Switch failed: ${err.message}`;
-    sel.value = currentModelFile;
+    sub.textContent = `Reload failed: ${err.message}`;
+    modelSel.value = currentModelFile;
+    ctxSel.value = currentCtxKey;
   } finally {
     dot.classList.remove('busy');
-    sel.disabled = false; btn.disabled = false;
+    modelSel.disabled = false; ctxSel.disabled = false; btn.disabled = false;
   }
+}
+
+async function onSwitchModel(sel) {
+  const target = sel.value;
+  if (!target || target === currentModelFile) return;
+  await applyRuntimeConfig({model: target}, target.replace(/\.vxq$/i, ''));
+}
+
+async function onSwitchCtx(sel) {
+  const key = sel.value;
+  if (!key || key === currentCtxKey) return;
+  const [slots, ctx] = key.split(':').map(Number);
+  await applyRuntimeConfig({slots, ctx}, `${slots}×${Math.round(ctx / 1024)}K`);
 }
 
 refreshHealth();
@@ -449,19 +494,21 @@ async function sendMsg() {
 
 
 class VortexQDaemon:
-    def __init__(self, base_args: list[str], bin_path: str, model_path: str, ngram_path: str):
+    def __init__(self, extra_args: list[str], bin_path: str, model_path: str, ngram_path: str, slots: int, ctx: int):
         self.lock = threading.Lock()
-        self.base_args = list(base_args)
+        self.extra_args = list(extra_args)
         self.bin_path = bin_path
         self.proc = None
         self.current_model_path = model_path
         self.current_ngram_path = ngram_path
+        self.slots = slots
+        self.ctx = ctx
         self.vram_used = 0.0
         self.vram_total = 0.0
-        self._start_locked(model_path, ngram_path)
+        self._start_locked(model_path, ngram_path, slots, ctx)
 
-    def _start_locked(self, model_path: str, ngram_path: str):
-        cmd = [self.bin_path, model_path, ngram_path] + self.base_args
+    def _start_locked(self, model_path: str, ngram_path: str, slots: int, ctx: int):
+        cmd = [self.bin_path, model_path, ngram_path, "--slots", str(slots), "-c", str(ctx)] + self.extra_args
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -478,10 +525,12 @@ class VortexQDaemon:
         self.proc = proc
         self.current_model_path = model_path
         self.current_ngram_path = ngram_path
+        self.slots = slots
+        self.ctx = ctx
         self.vram_used = float(parts[1]) if len(parts) > 1 else 0.0
         self.vram_total = float(parts[2]) if len(parts) > 2 else 0.0
         print(
-            f"[VortexQ Server] Daemon READY ({os.path.basename(model_path)}) | "
+            f"[VortexQ Server] Daemon READY ({os.path.basename(model_path)} | {slots}x{ctx // 1024}K) | "
             f"VRAM: {self.vram_used:.2f} / {self.vram_total:.2f} GiB",
             flush=True,
         )
@@ -499,15 +548,22 @@ class VortexQDaemon:
                     pass
             self.proc = None
 
-    def switch_model(self, model_path: str, ngram_path: str):
+    def switch_model(self, model_path: str | None = None, ngram_path: str | None = None,
+                     slots: int | None = None, ctx: int | None = None):
         with self.lock:
-            old_m, old_ng = self.current_model_path, self.current_ngram_path
+            old_m, old_ng, old_slots, old_ctx = (
+                self.current_model_path, self.current_ngram_path, self.slots, self.ctx
+            )
+            new_m = model_path or old_m
+            new_ng = ngram_path or old_ng
+            new_slots = slots if slots is not None else old_slots
+            new_ctx = ctx if ctx is not None else old_ctx
             self._stop_locked()
             try:
-                self._start_locked(model_path, ngram_path)
+                self._start_locked(new_m, new_ng, new_slots, new_ctx)
             except Exception:
-                # Best-effort restore previous model so server stays alive
-                self._start_locked(old_m, old_ng)
+                # Best-effort restore previous config so server stays alive
+                self._start_locked(old_m, old_ng, old_slots, old_ctx)
                 raise
 
     def stream_generate(self, prompt: str, max_tokens: int = 1024, img_path: str = "-"):
@@ -781,13 +837,13 @@ def main():
     args = ap.parse_args()
 
     models_dir = args.models_dir or os.path.dirname(os.path.abspath(args.model))
-    base_args = ["--slots", str(args.slots), "-c", str(args.ctx), "--daemon", "--raw"]
+    extra_args = ["--daemon", "--raw"]
     if args.vision:
-        base_args += ["--vision", args.vision]
+        extra_args += ["--vision", args.vision]
     if args.mtp:
-        base_args += ["--mtp", args.mtp]
+        extra_args += ["--mtp", args.mtp]
 
-    daemon = VortexQDaemon(base_args, args.bin, args.model, args.ngram)
+    daemon = VortexQDaemon(extra_args, args.bin, args.model, args.ngram, args.slots, args.ctx)
     active_alias = args.alias
 
     def current_model_id() -> str:
@@ -816,8 +872,8 @@ def main():
                     "file": os.path.basename(daemon.current_model_path),
                     "vram_used_gib": daemon.vram_used,
                     "vram_total_gib": daemon.vram_total,
-                    "slots": args.slots,
-                    "ctx": args.ctx,
+                    "slots": daemon.slots,
+                    "ctx": daemon.ctx,
                     "vision": bool(args.vision),
                 })
             elif self.path == "/api/models":
@@ -858,19 +914,48 @@ def main():
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
             if self.path == "/api/switch":
                 target_file = os.path.basename(str(body.get("model", "")).strip())
-                models = discover_models(models_dir, args.bin, args.ngram)
-                match = next((m for m in models if m["file"] == target_file), None)
-                if not match:
-                    self._json(404, {"error": f"model not found: {target_file}"})
-                    return
+                new_model_path = None
+                new_ngram_path = None
+                if target_file:
+                    models = discover_models(models_dir, args.bin, args.ngram)
+                    match = next((m for m in models if m["file"] == target_file), None)
+                    if not match:
+                        self._json(404, {"error": f"model not found: {target_file}"})
+                        return
+                    new_model_path, new_ngram_path = match["path"], match["ngram"]
+
+                new_ctx = body.get("ctx")
+                if new_ctx is not None:
+                    try:
+                        new_ctx = int(new_ctx)
+                    except (TypeError, ValueError):
+                        self._json(400, {"error": "invalid ctx"})
+                        return
+                    if new_ctx < 2048 or new_ctx > 262144:
+                        self._json(400, {"error": "ctx must be between 2048 and 262144"})
+                        return
+
+                new_slots = body.get("slots")
+                if new_slots is not None:
+                    try:
+                        new_slots = int(new_slots)
+                    except (TypeError, ValueError):
+                        self._json(400, {"error": "invalid slots"})
+                        return
+                    if new_slots < 1 or new_slots > 4:
+                        self._json(400, {"error": "slots must be between 1 and 4"})
+                        return
+
                 try:
-                    daemon.switch_model(match["path"], match["ngram"])
+                    daemon.switch_model(new_model_path, new_ngram_path, new_slots, new_ctx)
                     self._json(200, {
                         "status": "ok",
                         "model": current_model_id(),
                         "file": os.path.basename(daemon.current_model_path),
                         "vram_used_gib": daemon.vram_used,
                         "vram_total_gib": daemon.vram_total,
+                        "slots": daemon.slots,
+                        "ctx": daemon.ctx,
                     })
                 except Exception as e:
                     self._json(500, {"error": str(e)})
