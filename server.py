@@ -38,11 +38,24 @@ HTML_UI = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     border-bottom: 1px solid var(--border); background: rgba(10, 12, 16, 0.9); backdrop-filter: blur(12px);
   }
-  .brand { display: flex; align-items: center; gap: 8px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); flex-shrink: 0; }
+  .dot.busy { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
   .brand-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
-  .hdr-right { display: flex; align-items: center; gap: 6px; }
+  .model-sel {
+    background: var(--surface); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 3px 8px; font-size: 12.5px; font-weight: 600;
+    font-family: ui-monospace, monospace; max-width: 290px; cursor: pointer; outline: none;
+  }
+  .model-sel:hover, .model-sel:focus { border-color: var(--accent); }
+  .model-sel:disabled { opacity: 0.5; cursor: wait; }
+  .sys-pill {
+    align-self: center; font-size: 11.5px; color: var(--muted); font-family: ui-monospace, monospace;
+    background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px;
+  }
+  .hdr-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .chip {
     font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
     background: var(--surface); border: 1px solid var(--border); padding: 4px 8px; border-radius: 999px;
@@ -170,9 +183,14 @@ HTML_UI = r"""<!DOCTYPE html>
 <div class="app">
   <header>
     <div class="brand">
-      <div class="dot"></div>
+      <div class="dot" id="status-dot"></div>
       <div>
-        <div class="brand-name">VortexQ · Qwen4-35B-A3B</div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="brand-name">VortexQ</span>
+          <select class="model-sel" id="model-sel" onchange="onSwitchModel(this)" title="Switch loaded .vxq model">
+            <option value="">Loading models...</option>
+          </select>
+        </div>
         <div class="brand-sub" id="vram-sub">Connecting...</div>
       </div>
     </div>
@@ -211,8 +229,9 @@ HTML_UI = r"""<!DOCTYPE html>
         <label class="toggle"><input type="checkbox" id="think-toggle" checked> Thinking</label>
         <select class="tok-sel" id="maxtok">
           <option value="512">512 tok</option>
-          <option value="1024" selected>1024 tok</option>
-          <option value="2048">2048 tok</option>
+          <option value="1024">1024 tok</option>
+          <option value="2048" selected>2048 tok</option>
+          <option value="4096">4096 tok</option>
         </select>
       </div>
     </div>
@@ -223,13 +242,73 @@ HTML_UI = r"""<!DOCTYPE html>
 let pendingImgB64 = null, pendingImgUrl = null;
 const promptEl = document.getElementById('prompt');
 
-fetch('/health').then(r => r.json()).then(d => {
-  document.getElementById('vram-sub').textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
-  const k = Math.round(d.ctx / 1024);
-  document.getElementById('ctx-chip').textContent = `${d.vision ? 'Vision + ' : ''}${d.slots}×${k}K`;
-}).catch(() => {
-  document.getElementById('vram-sub').textContent = 'Offline';
-});
+let currentModelFile = '';
+
+async function refreshHealth() {
+  try {
+    const d = await fetch('/health').then(r => r.json());
+    document.getElementById('vram-sub').textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
+    const k = Math.round(d.ctx / 1024);
+    document.getElementById('ctx-chip').textContent = `${d.vision ? 'Vision + ' : ''}${d.slots}×${k}K`;
+    document.getElementById('status-dot').classList.remove('busy');
+  } catch {
+    document.getElementById('vram-sub').textContent = 'Offline';
+  }
+}
+
+async function loadModels() {
+  try {
+    const d = await fetch('/api/models').then(r => r.json());
+    const sel = document.getElementById('model-sel');
+    sel.innerHTML = '';
+    currentModelFile = d.active || '';
+    for (const m of (d.models || [])) {
+      const opt = document.createElement('option');
+      opt.value = m.file;
+      const label = m.file.replace(/\.vxq$/i, '');
+      opt.textContent = `${label} (${m.size_gib}G)`;
+      if (m.file === currentModelFile) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  } catch {}
+}
+
+async function onSwitchModel(sel) {
+  const target = sel.value;
+  if (!target || target === currentModelFile) return;
+  const btn = document.getElementById('send-btn');
+  const dot = document.getElementById('status-dot');
+  const sub = document.getElementById('vram-sub');
+  sel.disabled = true; btn.disabled = true;
+  dot.classList.add('busy');
+  sub.textContent = `Loading ${target.replace(/\.vxq$/i, '')}...`;
+  try {
+    const res = await fetch('/api/switch', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model: target}),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || 'Switch failed');
+    currentModelFile = d.file || target;
+    sub.textContent = `${d.vram_used_gib} / ${d.vram_total_gib} GiB VRAM · Ready`;
+    const chat = document.getElementById('chat');
+    const pill = document.createElement('div');
+    pill.className = 'sys-pill';
+    pill.textContent = `Switched to ${currentModelFile.replace(/\.vxq$/i, '')} (${d.vram_used_gib} GiB)`;
+    chat.appendChild(pill);
+    chat.scrollTop = chat.scrollHeight;
+  } catch (err) {
+    sub.textContent = `Switch failed: ${err.message}`;
+    sel.value = currentModelFile;
+  } finally {
+    dot.classList.remove('busy');
+    sel.disabled = false; btn.disabled = false;
+  }
+}
+
+refreshHealth();
+loadModels();
 
 promptEl.addEventListener('input', () => {
   promptEl.style.height = 'auto';
@@ -370,23 +449,66 @@ async function sendMsg() {
 
 
 class VortexQDaemon:
-    def __init__(self, cmd: list[str]):
+    def __init__(self, base_args: list[str], bin_path: str, model_path: str, ngram_path: str):
         self.lock = threading.Lock()
-        self.proc = subprocess.Popen(
+        self.base_args = list(base_args)
+        self.bin_path = bin_path
+        self.proc = None
+        self.current_model_path = model_path
+        self.current_ngram_path = ngram_path
+        self.vram_used = 0.0
+        self.vram_total = 0.0
+        self._start_locked(model_path, ngram_path)
+
+    def _start_locked(self, model_path: str, ngram_path: str):
+        cmd = [self.bin_path, model_path, ngram_path] + self.base_args
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-        ready = self.proc.stdout.readline().decode("utf-8", errors="replace").strip()
+        ready = proc.stdout.readline().decode("utf-8", errors="replace").strip()
         if not ready.startswith("READY"):
-            err = self.proc.stderr.read().decode("utf-8", errors="replace")
+            err = proc.stderr.read().decode("utf-8", errors="replace")
+            proc.kill()
             raise RuntimeError(f"vortexq daemon failed to start: {ready}\n{err}")
         parts = ready.split()
+        self.proc = proc
+        self.current_model_path = model_path
+        self.current_ngram_path = ngram_path
         self.vram_used = float(parts[1]) if len(parts) > 1 else 0.0
         self.vram_total = float(parts[2]) if len(parts) > 2 else 0.0
-        print(f"[VortexQ Server] Daemon READY | VRAM: {self.vram_used:.2f} / {self.vram_total:.2f} GiB", flush=True)
+        print(
+            f"[VortexQ Server] Daemon READY ({os.path.basename(model_path)}) | "
+            f"VRAM: {self.vram_used:.2f} / {self.vram_total:.2f} GiB",
+            flush=True,
+        )
+
+    def _stop_locked(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    pass
+            self.proc = None
+
+    def switch_model(self, model_path: str, ngram_path: str):
+        with self.lock:
+            old_m, old_ng = self.current_model_path, self.current_ngram_path
+            self._stop_locked()
+            try:
+                self._start_locked(model_path, ngram_path)
+            except Exception:
+                # Best-effort restore previous model so server stays alive
+                self._start_locked(old_m, old_ng)
+                raise
 
     def stream_generate(self, prompt: str, max_tokens: int = 1024, img_path: str = "-"):
         pbytes = prompt.encode("utf-8")
@@ -613,11 +735,42 @@ def parse_qwen_response(raw_text: str) -> tuple[str, str, list[dict]]:
     return reasoning, rest, tool_calls
 
 
+def discover_models(models_dir: str, bin_path: str, default_ngram: str) -> list[dict]:
+    if not models_dir or not os.path.isdir(models_dir):
+        return []
+    is_qwen4_bin = "qwen4" in os.path.basename(bin_path).lower()
+    official_ng = os.path.join(models_dir, "Qwen4-35B-A3B-ngram.int4")
+    uncensored_ng = os.path.join(models_dir, "Qwen4-35B-A3B-Uncensored-ngram.int4")
+    items = []
+    for fname in sorted(os.listdir(models_dir)):
+        if not fname.endswith(".vxq"):
+            continue
+        if is_qwen4_bin and "qwen4" not in fname.lower():
+            continue
+        fpath = os.path.join(models_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        if "uncensored" in fname.lower() and os.path.isfile(uncensored_ng):
+            ng = uncensored_ng
+        elif os.path.isfile(official_ng):
+            ng = official_ng
+        else:
+            ng = default_ngram
+        items.append({
+            "file": fname,
+            "path": fpath,
+            "ngram": ng,
+            "size_gib": round(os.path.getsize(fpath) / (1024**3), 2),
+        })
+    return items
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--ngram", required=True)
+    ap.add_argument("--models-dir", default="")
     ap.add_argument("--vision", default="")
     ap.add_argument("--mtp", default="")
     ap.add_argument("--alias", default="")
@@ -627,14 +780,21 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
 
-    model_id = args.alias or os.path.basename(args.model)
-    cmd = [args.bin, args.model, args.ngram, "--slots", str(args.slots), "-c", str(args.ctx), "--daemon", "--raw"]
+    models_dir = args.models_dir or os.path.dirname(os.path.abspath(args.model))
+    base_args = ["--slots", str(args.slots), "-c", str(args.ctx), "--daemon", "--raw"]
     if args.vision:
-        cmd += ["--vision", args.vision]
+        base_args += ["--vision", args.vision]
     if args.mtp:
-        cmd += ["--mtp", args.mtp]
+        base_args += ["--mtp", args.mtp]
 
-    daemon = VortexQDaemon(cmd)
+    daemon = VortexQDaemon(base_args, args.bin, args.model, args.ngram)
+    active_alias = args.alias
+
+    def current_model_id() -> str:
+        cur_file = os.path.basename(daemon.current_model_path)
+        if active_alias and cur_file == os.path.basename(args.model):
+            return active_alias
+        return cur_file
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -652,18 +812,32 @@ def main():
             if self.path == "/health":
                 self._json(200, {
                     "status": "ok",
-                    "model": model_id,
+                    "model": current_model_id(),
+                    "file": os.path.basename(daemon.current_model_path),
                     "vram_used_gib": daemon.vram_used,
                     "vram_total_gib": daemon.vram_total,
                     "slots": args.slots,
                     "ctx": args.ctx,
                     "vision": bool(args.vision),
                 })
+            elif self.path == "/api/models":
+                models = discover_models(models_dir, args.bin, args.ngram)
+                cur_file = os.path.basename(daemon.current_model_path)
+                if not any(m["file"] == cur_file for m in models):
+                    models.insert(0, {
+                        "file": cur_file,
+                        "size_gib": round(os.path.getsize(daemon.current_model_path) / (1024**3), 2)
+                        if os.path.isfile(daemon.current_model_path) else 0.0,
+                    })
+                self._json(200, {
+                    "active": cur_file,
+                    "models": [{"file": m["file"], "size_gib": m["size_gib"]} for m in models],
+                })
             elif self.path == "/v1/models":
                 self._json(200, {
                     "object": "list",
                     "data": [{
-                        "id": model_id,
+                        "id": current_model_id(),
                         "object": "model",
                         "created": int(time.time()),
                         "owned_by": "vortexq",
@@ -682,7 +856,25 @@ def main():
         def do_POST(self):
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
-            if self.path == "/api/chat":
+            if self.path == "/api/switch":
+                target_file = os.path.basename(str(body.get("model", "")).strip())
+                models = discover_models(models_dir, args.bin, args.ngram)
+                match = next((m for m in models if m["file"] == target_file), None)
+                if not match:
+                    self._json(404, {"error": f"model not found: {target_file}"})
+                    return
+                try:
+                    daemon.switch_model(match["path"], match["ngram"])
+                    self._json(200, {
+                        "status": "ok",
+                        "model": current_model_id(),
+                        "file": os.path.basename(daemon.current_model_path),
+                        "vram_used_gib": daemon.vram_used,
+                        "vram_total_gib": daemon.vram_total,
+                    })
+                except Exception as e:
+                    self._json(500, {"error": str(e)})
+            elif self.path == "/api/chat":
                 raw_user = body.get("prompt", "")
                 max_tok = int(body.get("max_tokens", 1024))
                 img_b64 = body.get("image_b64")
@@ -734,7 +926,7 @@ def main():
                                     "id": req_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
-                                    "model": model_id,
+                                    "model": current_model_id(),
                                     "choices": [{"index": 0, "delta": {"content": ev["token"]}, "finish_reason": None}],
                                 }
                                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
@@ -754,7 +946,7 @@ def main():
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": model_id,
+                            "model": current_model_id(),
                             "choices": [{
                                 "index": 0,
                                 "delta": delta,
@@ -768,7 +960,7 @@ def main():
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": model_id,
+                            "model": current_model_id(),
                             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                         }
                         self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode("utf-8"))
@@ -796,7 +988,7 @@ def main():
                         "id": req_id,
                         "object": "chat.completion",
                         "created": created,
-                        "model": model_id,
+                        "model": current_model_id(),
                         "choices": [{
                             "index": 0,
                             "message": msg,
