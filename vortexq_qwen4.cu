@@ -41,7 +41,7 @@ constexpr int GROUP_SIZE = 128;
 constexpr int TYPE_VQ15 = 15;
 constexpr int TYPE_VQ2 = 2;
 constexpr int TYPE_VQ4 = 4;
-constexpr int TYPE_U8_BIT = 8;
+constexpr int TYPE_U8_BIT = 64;
 
 // Qwen4-35B-A3B fixed architectural constants
 constexpr int Q4_H = 2048;

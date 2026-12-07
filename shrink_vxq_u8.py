@@ -18,10 +18,10 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 GROUP_SIZE = 128
 BLOCK_ROWS = 16
 
-TYPE_VQ15 = 1
+TYPE_VQ15 = 15
 TYPE_VQ2 = 2
 TYPE_VQ4 = 4
-TYPE_U8_BIT = 8
+TYPE_U8_BIT = 64
 
 
 def quantize_scales_u8(s_f16: np.ndarray) -> tuple[bytes, float]:
