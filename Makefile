@@ -1,6 +1,7 @@
 NVCC ?= nvcc
-ARCH ?= sm_86
-NVCC_FLAGS = -O3 -use_fast_math -arch=$(ARCH) -std=c++17
+ARCH ?=
+ARCH_FLAGS := $(if $(ARCH),-arch=$(ARCH),-gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86)
+NVCC_FLAGS = -O3 -use_fast_math $(ARCH_FLAGS) -std=c++17
 
 CLANGXX ?= clang++
 MACOS_FLAGS = -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation
@@ -15,7 +16,7 @@ qwen4: vortexq_qwen4
 vortexq: vortexq.cu
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
-vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh vortexq_prefill.cuh vortexq_dflash2.cuh
+vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh vortexq_prefill.cuh vortexq_dflash2.cuh vortexq_expcache.cuh
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 macos: vortexq_qwen4_metal vortexq_qwen4.metallib

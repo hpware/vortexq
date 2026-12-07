@@ -1324,6 +1324,7 @@ static void launch_vq4_batch(
 }
 
 #include "vortexq_dflash2.cuh"
+#include "vortexq_expcache.cuh"
 
 // ============================================================================
 // Main Runner
@@ -1338,6 +1339,7 @@ int main(int argc, char** argv) {
     std::string prompt = "Explain in 3 concise sentences how a 35-billion-parameter MoE model runs on a 12GB GPU.";
     std::string vision_path, image_path, mtp_path, dflash_path;
     int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512, mtp_draft = 2, dflash_tap = 0;
+    int exp_cache_slots = 0, vram_budget_mb = 0;
     bool raw_prompt = false, daemon_mode = false;
 
     for (int i = 3; i < argc; ++i) {
@@ -1351,6 +1353,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-draft" && i + 1 < argc) mtp_draft = std::max(1, std::min(2, atoi(argv[++i])));
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
         else if (a == "--dflash-tap" && i + 1 < argc) dflash_tap = std::max(0, std::min(2, atoi(argv[++i])));
+        else if (a == "--expert-cache" && i + 1 < argc) exp_cache_slots = std::max(0, std::min(Q4_E, atoi(argv[++i])));
+        else if (a == "--vram-mb" && i + 1 < argc) vram_budget_mb = std::max(2048, atoi(argv[++i]));
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
         else if (a == "--raw") raw_prompt = true;
@@ -1437,7 +1441,18 @@ int main(int argc, char** argv) {
     memcpy(ple_vs, mapped + tmap.at("ple.vocab_sizes").offset, 128);
     memcpy(ple_vo, mapped + tmap.at("ple.vocab_offsets").offset, 128);
 
-    // Upload 40 layers
+    // Auto-enable per-expert VRAM LRU cache when VRAM budget is specified or GPU < file_size + 512 MiB (e.g. RTX 2060 6GB!)
+    {
+        size_t fb0 = 0, tb0 = 0; cudaMemGetInfo(&fb0, &tb0);
+        if (exp_cache_slots == 0 && vram_budget_mb == 0 && tb0 < file_size + (512ULL << 20)) {
+            vram_budget_mb = std::max(4096, (int)(tb0 / (1024ULL * 1024ULL)) - 220);
+            fprintf(stderr, "[VortexQ] Auto-enabling 6GB/low-VRAM Expert LRU Cache (budget=%d MiB on %.2f GiB GPU)\n",
+                    vram_budget_mb, (double)tb0 / (1024.0*1024.0*1024.0));
+        }
+    }
+    bool defer_moe_upload = (exp_cache_slots > 0 && exp_cache_slots < Q4_E) || (vram_budget_mb > 0);
+
+    // Upload 40 layers (dense weights always in VRAM; MoE experts full or LRU-cached)
     std::vector<Qwen4Layer> layers(hdr.num_layers);
     for (uint32_t l = 0; l < hdr.num_layers; ++l) {
         std::string p = "L" + std::to_string(l) + ".";
@@ -1474,8 +1489,10 @@ int main(int argc, char** argv) {
         lw.moe_sh_g = upload_qmat(mapped, tmap.at(p + "moe.sh_g"));
         lw.moe_sh_u = upload_qmat(mapped, tmap.at(p + "moe.sh_u"));
         lw.moe_sh_d = upload_qmat(mapped, tmap.at(p + "moe.sh_d"));
-        lw.moe_gu = upload_qmat(mapped, tmap.at(p + "moe.gu"));
-        lw.moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
+        if (!defer_moe_upload) {
+            lw.moe_gu = upload_qmat(mapped, tmap.at(p + "moe.gu"));
+            lw.moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
+        }
     }
 
     // Load optional INT8 Vision Encoder (.vxv, ~430 MiB VRAM)
@@ -1725,14 +1742,39 @@ int main(int argc, char** argv) {
         if (!dflash.load(dflash_path, layers)) return 1;
     }
 
+    ExpertCache exp_cache;
+    if (defer_moe_upload) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        size_t fb = 0, tb = 0; cudaMemGetInfo(&fb, &tb);
+        size_t used_b = tb - fb;
+        size_t bps = ExpertCache::bytes_per_slot_all_layers(mapped, tmap, hdr.num_layers);
+        int S = exp_cache_slots;
+        if (S <= 0 && vram_budget_mb > 0) {
+            size_t budget_b = (size_t)vram_budget_mb * 1024ULL * 1024ULL;
+            size_t margin_b = 140ULL << 20;
+            size_t avail_b = (budget_b > used_b + margin_b) ? (budget_b - used_b - margin_b) : (bps * 16);
+            S = std::max(16, std::min(Q4_E, (int)(avail_b / std::max<size_t>(bps, 1))));
+        }
+        if (S >= Q4_E) {
+            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+                std::string p = "L" + std::to_string(l) + ".";
+                layers[l].moe_gu = upload_qmat(mapped, tmap.at(p + "moe.gu"));
+                layers[l].moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
+            }
+        } else {
+            exp_cache.init(S, hdr.num_layers, mapped, tmap, layers, stream);
+        }
+    }
+
     CUDA_CHECK(cudaDeviceSynchronize());
     size_t free_b = 0, total_b = 0; cudaMemGetInfo(&free_b, &total_b);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (slots=%d x ctx=%d INT4 KV%s%s%s)\n",
+    fprintf(stderr, "[VortexQ Qwen4-35B-A3B] Loaded in %.2fs | VRAM: %.2f / %.2f GiB (slots=%d x ctx=%d INT4 KV%s%s%s%s)\n",
             load_s, (double)(total_b - free_b) / (1024.0*1024.0*1024.0),
             (double)total_b / (1024.0*1024.0*1024.0), num_slots, max_ctx,
             vision.loaded ? " + Vision" : "", mtp.loaded ? " + MTP" : "",
-            dflash.loaded ? " + DFlash2" : "");
+            dflash.loaded ? " + DFlash2" : "",
+            exp_cache.enabled ? (" + ExpCache " + std::to_string(exp_cache.num_slots) + "/256").c_str() : "");
 
     // Optional image encoding
     half* d_vis_embeds = nullptr;
@@ -1880,6 +1922,9 @@ int main(int argc, char** argv) {
             run_hc_mix(lw.mhc, true);
             fp16_gemv_kernel<<<Q4_E / 8, 256, 0, stream>>>(Q4_E, Q4_H, lw.moe_gate, d_x, d_router);
             moe_topk8_router_kernel<<<1, 256, 0, stream>>>(d_router, d_topk_ids, d_topk_w);
+            if (exp_cache.enabled) {
+                exp_cache.resolve_and_load((int)l, Q4_TOPK, d_topk_ids, layers[l], stream);
+            }
             fp16_gemv_kernel<<<1, 256, 0, stream>>>(1, Q4_H, lw.moe_sh_gate, d_x, d_sh_gl);
 
             rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
@@ -1933,20 +1978,22 @@ int main(int argc, char** argv) {
 
     cudaGraph_t g_pf = nullptr, g_pf_vis = nullptr, g_dec = nullptr;
     cudaGraphExec_t exec_pf = nullptr, exec_pf_vis = nullptr, exec_dec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    emit_forward(false, false);
-    CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf));
-    CUDA_CHECK(cudaGraphInstantiate(&exec_pf, g_pf, 0));
+    if (!exp_cache.enabled) {
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        emit_forward(false, false);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_pf, g_pf, 0));
 
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    emit_forward(false, true);
-    CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf_vis));
-    CUDA_CHECK(cudaGraphInstantiate(&exec_pf_vis, g_pf_vis, 0));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        emit_forward(false, true);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf_vis));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_pf_vis, g_pf_vis, 0));
 
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    emit_forward(true, false);
-    CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec));
-    CUDA_CHECK(cudaGraphInstantiate(&exec_dec, g_dec, 0));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        emit_forward(true, false);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_dec, g_dec, 0));
+    }
 
     auto reset_states = [&]() {
         for (uint32_t l = 0; l < hdr.num_layers; ++l) {
@@ -2091,6 +2138,9 @@ int main(int argc, char** argv) {
             fp16_gemm_batch_kernel<<<Q4_E / 8, 256, 0, stream>>>(B, Q4_E, Q4_H, lw.moe_gate, pf_x, pf_router);
             moe_topk8_router_batch_kernel<<<B, 256, 0, stream>>>(pf_router, pf_topk_ids, pf_topk_w);
             moe_group_experts_kernel<<<1, 1, 0, stream>>>(B, pf_topk_ids, pf_u_exp, pf_u_off, pf_u_cnt, pf_g_bs, pf_n_unique);
+            if (exp_cache.enabled) {
+                exp_cache.resolve_and_load_batch((int)l, pf_n_unique, pf_u_exp, layers[l], stream);
+            }
             fp16_gemm_batch_kernel<<<1, 256, 0, stream>>>(B, 1, Q4_H, lw.moe_sh_gate, pf_x, pf_sh_gl);
 
             rht256_i8_batch_kernel<<<dim3(Q4_H / 256, B), 32, 0, stream>>>(pf_x, Q4_H, d_signs, pf_x_i8, pf_x_sc);
@@ -2341,11 +2391,12 @@ int main(int argc, char** argv) {
             if (sys_boundary < 32 || sys_boundary >= n_pf - 1) sys_boundary = -1;
         }
 
-        // Batched prefill (chunks of up to PF_MAX_B=32) for all tokens except the final one
+        // Batched prefill (chunks of up to PF_MAX_B=32, or S/8 when expert cache is active)
+        int max_pf_b = exp_cache.enabled ? std::max(1, std::min(PF_MAX_B, exp_cache.num_slots / Q4_TOPK)) : PF_MAX_B;
         while (pos + 1 < n_pf) {
             int limit = (n_pf - 1) - pos;
             if (sys_boundary > pos && sys_boundary < n_pf) limit = std::min(limit, sys_boundary - pos);
-            int chunk = std::min(PF_MAX_B, limit);
+            int chunk = std::min(max_pf_b, limit);
             run_prefill_chunk(r_ids, r_vmap, req_vis, pos, chunk, false);
             if (dflash.loaded) {
                 dflash.commit_ctx(pos, chunk, d_signs, stream);
@@ -2383,7 +2434,8 @@ int main(int argc, char** argv) {
                 upload_ple_for_token(tid);
                 CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_token_id, &tid, 4, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+                if (exp_cache.enabled) emit_forward(true, false);
+                else CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
                 if (mtp.loaded) {
                     CUDA_CHECK(cudaMemcpyAsync(mtp.d_spec_h, d_hc, Q4_HCH * sizeof(half), cudaMemcpyDeviceToDevice, stream));
                 }
@@ -2413,6 +2465,7 @@ int main(int argc, char** argv) {
         };
 
         auto t_dec0 = std::chrono::steady_clock::now();
+        if (exp_cache.enabled) exp_cache.reset_stats();
         int generated = 0;
         int mtp_total_drafts = 0, mtp_total_accepted = 0;
         if (!mtp.loaded && !dflash.loaded) {
@@ -2423,12 +2476,18 @@ int main(int argc, char** argv) {
                 if (step + 1 < req_max_tok && pos < max_ctx) {
                     upload_ple_for_token(next_tok);
                     CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
+                    if (exp_cache.enabled) emit_forward(true, false);
+                    else CUDA_CHECK(cudaGraphLaunch(exec_dec, stream));
                     if (req_nvis == 0) kv_tokens.push_back(next_tok);
                     CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_token_id, 4, cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     pos++;
                 }
+            }
+            if (exp_cache.enabled && !stream_hex && (exp_cache.hits + exp_cache.misses) > 0) {
+                fprintf(stderr, "\n[VortexQ ExpCache] %d/256 slots/layer | decode hits=%llu misses=%llu (%.1f%% hit rate)\n",
+                        exp_cache.num_slots, (unsigned long long)exp_cache.hits, (unsigned long long)exp_cache.misses,
+                        100.0 * (double)exp_cache.hits / (double)(exp_cache.hits + exp_cache.misses));
             }
         } else if (dflash.loaded) {
             // Lossless greedy DFlash2 parallel block-diffusion speculative decode (block_size=8, K=7)!
