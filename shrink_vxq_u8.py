@@ -46,7 +46,7 @@ def shrink_vxq(in_path: str, out_path: str):
         hdr_raw = fin.read(HEADER_SIZE)
         hdr = list(struct.unpack(HEADER_FMT, hdr_raw))
         magic = hdr[0]
-        if magic != b"VXQ1":
+        if magic not in (b"VXQ1", b"VXQ2"):
             raise ValueError(f"Unsupported magic: {magic!r}")
         cb_off, tok_off, dir_off = hdr[17], hdr[18], hdr[19]
 

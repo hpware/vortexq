@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import select
 import subprocess
 import tempfile
 import threading
@@ -566,9 +567,14 @@ class VortexQDaemon:
                 self._start_locked(old_m, old_ng, old_slots, old_ctx)
                 raise
 
-    def stream_generate(self, prompt: str, max_tokens: int = 1024, img_path: str = "-"):
+    def stream_generate(self, prompt: str, max_tokens: int = 1024, img_path: str = "-", keepalive_sec: float = 0.0):
         pbytes = prompt.encode("utf-8")
-        with self.lock:
+        if keepalive_sec > 0.0:
+            while not self.lock.acquire(timeout=keepalive_sec):
+                yield {"ping": True}
+        else:
+            self.lock.acquire()
+        try:
             hdr = f"{max_tokens}\t{img_path}\t{len(pbytes)}\n".encode("utf-8")
             self.proc.stdin.write(hdr)
             self.proc.stdin.write(pbytes)
@@ -576,6 +582,11 @@ class VortexQDaemon:
             finished = False
             try:
                 while True:
+                    if keepalive_sec > 0.0:
+                        r, _, _ = select.select([self.proc.stdout], [], [], keepalive_sec)
+                        if not r:
+                            yield {"ping": True}
+                            continue
                     line = self.proc.stdout.readline()
                     if not line:
                         finished = True
@@ -602,6 +613,8 @@ class VortexQDaemon:
                     line = self.proc.stdout.readline()
                     if not line or line.startswith(b"DONE "):
                         break
+        finally:
+            self.lock.release()
 
 
 TOOL_SYSTEM_PROMPT = (
@@ -1003,55 +1016,68 @@ def main():
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     parts = []
-                    for ev in daemon.stream_generate(prompt, max_tok):
-                        if "token" in ev:
-                            parts.append(ev["token"])
-                            if not tools:
-                                chunk = {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": current_model_id(),
-                                    "choices": [{"index": 0, "delta": {"content": ev["token"]}, "finish_reason": None}],
-                                }
-                                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    last_write = time.monotonic()
+                    try:
+                        for ev in daemon.stream_generate(prompt, max_tok, keepalive_sec=2.0):
+                            if ev.get("ping"):
+                                self.wfile.write(b": keepalive\n\n")
                                 self.wfile.flush()
-                    if tools:
-                        reasoning, content, tool_calls = parse_qwen_response("".join(parts))
-                        delta: dict = {"role": "assistant"}
-                        if reasoning:
-                            delta["reasoning_content"] = reasoning
-                        if content:
-                            delta["content"] = content
-                        if tool_calls:
-                            delta["tool_calls"] = [
-                                {"index": idx, **tc} for idx, tc in enumerate(tool_calls)
-                            ]
-                        chunk = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": current_model_id(),
-                            "choices": [{
-                                "index": 0,
-                                "delta": delta,
-                                "finish_reason": "tool_calls" if tool_calls else "stop",
-                            }],
-                        }
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                                last_write = time.monotonic()
+                            elif "token" in ev:
+                                parts.append(ev["token"])
+                                if not tools:
+                                    chunk = {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": current_model_id(),
+                                        "choices": [{"index": 0, "delta": {"content": ev["token"]}, "finish_reason": None}],
+                                    }
+                                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                                    self.wfile.flush()
+                                    last_write = time.monotonic()
+                                elif time.monotonic() - last_write >= 2.0:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                    last_write = time.monotonic()
+                        if tools:
+                            reasoning, content, tool_calls = parse_qwen_response("".join(parts))
+                            delta: dict = {"role": "assistant"}
+                            if reasoning:
+                                delta["reasoning_content"] = reasoning
+                            if content:
+                                delta["content"] = content
+                            if tool_calls:
+                                delta["tool_calls"] = [
+                                    {"index": idx, **tc} for idx, tc in enumerate(tool_calls)
+                                ]
+                            chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": current_model_id(),
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                                }],
+                            }
+                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        else:
+                            end_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": current_model_id(),
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
-                    else:
-                        end_chunk = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": current_model_id(),
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        }
-                        self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                 else:
                     parts = []
                     meta = {}

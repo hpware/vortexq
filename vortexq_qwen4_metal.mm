@@ -35,6 +35,7 @@ static constexpr uint32_t TYPE_FP16 = 1;
 static constexpr uint32_t TYPE_VQ2 = 2;
 static constexpr uint32_t TYPE_VQ4 = 4;
 static constexpr uint32_t TYPE_VQ15 = 15;
+static constexpr uint32_t TYPE_U8_BIT = 64;
 
 static constexpr int Q4_H = 2048;
 static constexpr int Q4_HC = 4;
@@ -357,7 +358,7 @@ struct BPETokenizer {
 struct QMatSlice {
     uint32_t qtype = 0;
     int rows = 0, cols = 0;
-    uint64_t s0_off = 0, s1_off = 0, i0_off = 0, i1_off = 0;
+    uint64_t s0_off = 0, s1_off = 0, s0_u8_off = 0, s1_u8_off = 0, i0_off = 0, i1_off = 0;
 };
 
 static QMatSlice make_qmat_slice(const TensorMeta& m) {
@@ -365,21 +366,48 @@ static QMatSlice make_qmat_slice(const TensorMeta& m) {
     q.qtype = m.qtype;
     q.rows = (int)m.rows;
     q.cols = (int)m.cols;
-    size_t s_bytes = (size_t)q.rows * (q.cols / 128) * 2;
-    if (q.qtype == TYPE_VQ2) {
-        q.s0_off = m.offset;
-        q.i0_off = m.offset + s_bytes;
-    } else if (q.qtype == TYPE_VQ4) {
+    bool is_u8 = (m.qtype & TYPE_U8_BIT) != 0;
+    uint32_t base_qt = m.qtype & ~TYPE_U8_BIT;
+    size_t n_groups = (size_t)q.cols / 128;
+    size_t s_bytes = (size_t)q.rows * n_groups * 2;
+    size_t bmax_bytes = ((size_t)q.rows / 16) * 2;
+    size_t su8_bytes = (size_t)q.rows * n_groups;
+    if (base_qt == TYPE_VQ2) {
+        if (is_u8) {
+            q.s0_off = m.offset;
+            q.s0_u8_off = q.s0_off + bmax_bytes;
+            q.i0_off = q.s0_u8_off + su8_bytes;
+        } else {
+            q.s0_off = m.offset;
+            q.i0_off = m.offset + s_bytes;
+        }
+    } else if (base_qt == TYPE_VQ4) {
         size_t i_bytes = (size_t)q.rows * (q.cols / 4);
-        q.s0_off = m.offset;
-        q.s1_off = q.s0_off + s_bytes;
-        q.i0_off = q.s1_off + s_bytes;
-        q.i1_off = q.i0_off + i_bytes;
-    } else if (q.qtype == TYPE_VQ15) {
+        if (is_u8) {
+            q.s0_off = m.offset;
+            q.s0_u8_off = q.s0_off + bmax_bytes;
+            q.s1_off = q.s0_u8_off + su8_bytes;
+            q.s1_u8_off = q.s1_off + bmax_bytes;
+            q.i0_off = q.s1_u8_off + su8_bytes;
+            q.i1_off = q.i0_off + i_bytes;
+        } else {
+            q.s0_off = m.offset;
+            q.s1_off = q.s0_off + s_bytes;
+            q.i0_off = q.s1_off + s_bytes;
+            q.i1_off = q.i0_off + i_bytes;
+        }
+    } else if (base_qt == TYPE_VQ15) {
         size_t b_bytes = (size_t)q.rows * (q.cols / 8);
-        q.s0_off = m.offset;
-        q.i0_off = m.offset + s_bytes;
-        q.i1_off = q.i0_off + b_bytes;
+        if (is_u8) {
+            q.s0_off = m.offset;
+            q.s0_u8_off = q.s0_off + bmax_bytes;
+            q.i0_off = q.s0_u8_off + su8_bytes;
+            q.i1_off = q.i0_off + b_bytes;
+        } else {
+            q.s0_off = m.offset;
+            q.i0_off = m.offset + s_bytes;
+            q.i1_off = q.i0_off + b_bytes;
+        }
     }
     return q;
 }
@@ -461,6 +489,21 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     NSError* err = nil;
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) { fprintf(stderr, "PSO error %s: %s\n", name, [[err localizedDescription] UTF8String]); exit(1); }
+    return pso;
+}
+
+static id<MTLComputePipelineState> make_pso_u8(id<MTLDevice> dev, id<MTLLibrary> lib, const char* name, bool u8) {
+    MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&u8 type:MTLDataTypeBool atIndex:0];
+    NSError* err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
+    if (!fn) {
+        fprintf(stderr, "Missing Metal function %s (u8=%d): %s\n", name, (int)u8,
+                err ? [[err localizedDescription] UTF8String] : "unknown");
+        exit(1);
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) { fprintf(stderr, "PSO error %s (u8=%d): %s\n", name, (int)u8, [[err localizedDescription] UTF8String]); exit(1); }
     return pso;
 }
 
@@ -872,10 +915,10 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> pso_fd_split = make_pso(dev, lib, "qwen4_flash_decode_split_kernel");
         id<MTLComputePipelineState> pso_fd_reduce = make_pso(dev, lib, "qwen4_flash_decode_reduce_kernel");
         id<MTLComputePipelineState> pso_router = make_pso(dev, lib, "moe_topk8_router_kernel");
-        id<MTLComputePipelineState> pso_moe_vq15 = make_pso(dev, lib, "moe_vq15_h4_kernel");
-        id<MTLComputePipelineState> pso_moe_vq15_k512 = make_pso(dev, lib, "moe_vq15_h4_k512_kernel");
-        id<MTLComputePipelineState> pso_moe_vq2 = make_pso(dev, lib, "moe_vq2_h4_kernel");
-        id<MTLComputePipelineState> pso_moe_vq4 = make_pso(dev, lib, "moe_vq4_h4_kernel");
+        id<MTLComputePipelineState> pso_moe_vq15[2] = {make_pso_u8(dev, lib, "moe_vq15_h4_kernel", false), make_pso_u8(dev, lib, "moe_vq15_h4_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq15_k512[2] = {make_pso_u8(dev, lib, "moe_vq15_h4_k512_kernel", false), make_pso_u8(dev, lib, "moe_vq15_h4_k512_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq2[2] = {make_pso_u8(dev, lib, "moe_vq2_h4_kernel", false), make_pso_u8(dev, lib, "moe_vq2_h4_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq4[2] = {make_pso_u8(dev, lib, "moe_vq4_h4_kernel", false), make_pso_u8(dev, lib, "moe_vq4_h4_kernel", true)};
         id<MTLComputePipelineState> pso_moe_swi = make_pso(dev, lib, "moe_swiglu_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_sh_swi = make_pso(dev, lib, "shared_swiglu_rht256_h4_kernel");
         id<MTLComputePipelineState> pso_moe_comb = make_pso(dev, lib, "moe_combine_kernel");
@@ -904,10 +947,10 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> pso_full_attn_b = make_pso(dev, lib, "qwen4_full_attn_i4_batch_kernel");
         id<MTLComputePipelineState> pso_router_b = make_pso(dev, lib, "moe_topk8_router_batch_kernel");
         id<MTLComputePipelineState> pso_moe_group = make_pso(dev, lib, "moe_group_experts_kernel");
-        id<MTLComputePipelineState> pso_moe_vq15_g = make_pso(dev, lib, "moe_vq15_h4_grouped_kernel");
-        id<MTLComputePipelineState> pso_moe_vq15_g_k512 = make_pso(dev, lib, "moe_vq15_h4_grouped_k512_kernel");
-        id<MTLComputePipelineState> pso_moe_vq2_g = make_pso(dev, lib, "moe_vq2_h4_grouped_kernel");
-        id<MTLComputePipelineState> pso_moe_vq4_g = make_pso(dev, lib, "moe_vq4_h4_grouped_kernel");
+        id<MTLComputePipelineState> pso_moe_vq15_g[2] = {make_pso_u8(dev, lib, "moe_vq15_h4_grouped_kernel", false), make_pso_u8(dev, lib, "moe_vq15_h4_grouped_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq15_g_k512[2] = {make_pso_u8(dev, lib, "moe_vq15_h4_grouped_k512_kernel", false), make_pso_u8(dev, lib, "moe_vq15_h4_grouped_k512_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq2_g[2] = {make_pso_u8(dev, lib, "moe_vq2_h4_grouped_kernel", false), make_pso_u8(dev, lib, "moe_vq2_h4_grouped_kernel", true)};
+        id<MTLComputePipelineState> pso_moe_vq4_g[2] = {make_pso_u8(dev, lib, "moe_vq4_h4_grouped_kernel", false), make_pso_u8(dev, lib, "moe_vq4_h4_grouped_kernel", true)};
         id<MTLComputePipelineState> pso_sh_swi_b = make_pso(dev, lib, "shared_swiglu_rht256_h4_batch_kernel");
         id<MTLComputePipelineState> pso_moe_comb_b = make_pso(dev, lib, "moe_combine_batch_kernel");
         id<MTLComputePipelineState> pso_moe_comb_hc_b = make_pso(dev, lib, "moe_combine_hc_add_batch_kernel");
@@ -1300,8 +1343,10 @@ int main(int argc, char** argv) {
 
                 auto enc_moe = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xh4, id<MTLBuffer> out_b) {
                     GemvParams gp{M, K, 1.0f, per_slot};
-                    if (w.qtype == TYPE_VQ15) {
-                        [enc setComputePipelineState:(K == 512) ? pso_moe_vq15_k512 : pso_moe_vq15];
+                    int u8 = (w.qtype & TYPE_U8_BIT) ? 1 : 0;
+                    uint32_t bqt = w.qtype & ~TYPE_U8_BIT;
+                    if (bqt == TYPE_VQ15) {
+                        [enc setComputePipelineState:(K == 512) ? pso_moe_vq15_k512[u8] : pso_moe_vq15[u8]];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                         [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
                         [enc setBuffer:vxq_buf offset:w.i0_off atIndex:2];
@@ -1310,8 +1355,9 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:5];
                         [enc setBuffer:out_b offset:0 atIndex:6];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:7];
-                    } else if (w.qtype == TYPE_VQ4) {
-                        [enc setComputePipelineState:pso_moe_vq4];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:8];
+                    } else if (bqt == TYPE_VQ4) {
+                        [enc setComputePipelineState:pso_moe_vq4[u8]];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                         [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
                         [enc setBuffer:vxq_buf offset:w.s1_off atIndex:2];
@@ -1321,8 +1367,10 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:6];
                         [enc setBuffer:out_b offset:0 atIndex:7];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:9];
+                        [enc setBuffer:vxq_buf offset:w.s1_u8_off atIndex:10];
                     } else {
-                        [enc setComputePipelineState:pso_moe_vq2];
+                        [enc setComputePipelineState:pso_moe_vq2[u8]];
                         [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                         [enc setBuffer:vxq_buf offset:w.s0_off atIndex:1];
                         [enc setBuffer:vxq_buf offset:w.i0_off atIndex:2];
@@ -1330,8 +1378,9 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:4];
                         [enc setBuffer:out_b offset:0 atIndex:5];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:7];
                     }
-                    int n_tg = (w.qtype == TYPE_VQ15 && K == 512) ? ((M + 31) / 32) : ((M + 15) / 16);
+                    int n_tg = (bqt == TYPE_VQ15 && K == 512) ? ((M + 31) / 32) : ((M + 15) / 16);
                     [enc dispatchThreadgroups:MTLSizeMake(n_tg, Q4_TOPK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 };
                 enc_moe(lw.moe_gu, 2 * Q4_MOE_I, Q4_H, 0, b_x_h4, b_exp_gu);
@@ -1624,8 +1673,10 @@ int main(int argc, char** argv) {
 
                 auto enc_moe_g = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xh4, id<MTLBuffer> out_b) {
                     GemvParams gp{M, K, 1.0f, per_slot};
-                    if (w.qtype == TYPE_VQ15) {
-                        [enc setComputePipelineState:(K == 512) ? pso_moe_vq15_g_k512 : pso_moe_vq15_g];
+                    int u8 = (w.qtype & TYPE_U8_BIT) ? 1 : 0;
+                    uint32_t bqt = w.qtype & ~TYPE_U8_BIT;
+                    if (bqt == TYPE_VQ15) {
+                        [enc setComputePipelineState:(K == 512) ? pso_moe_vq15_g_k512[u8] : pso_moe_vq15_g[u8]];
                         [enc setBuffer:pf_n_unique offset:0 atIndex:0];
                         [enc setBuffer:pf_u_exp offset:0 atIndex:1];
                         [enc setBuffer:pf_u_off offset:0 atIndex:2];
@@ -1638,8 +1689,9 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:9];
                         [enc setBuffer:out_b offset:0 atIndex:10];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:11];
-                    } else if (w.qtype == TYPE_VQ4) {
-                        [enc setComputePipelineState:pso_moe_vq4_g];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:12];
+                    } else if (bqt == TYPE_VQ4) {
+                        [enc setComputePipelineState:pso_moe_vq4_g[u8]];
                         [enc setBuffer:pf_n_unique offset:0 atIndex:0];
                         [enc setBuffer:pf_u_exp offset:0 atIndex:1];
                         [enc setBuffer:pf_u_off offset:0 atIndex:2];
@@ -1653,8 +1705,10 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:10];
                         [enc setBuffer:out_b offset:0 atIndex:11];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:12];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:13];
+                        [enc setBuffer:vxq_buf offset:w.s1_u8_off atIndex:14];
                     } else {
-                        [enc setComputePipelineState:pso_moe_vq2_g];
+                        [enc setComputePipelineState:pso_moe_vq2_g[u8]];
                         [enc setBuffer:pf_n_unique offset:0 atIndex:0];
                         [enc setBuffer:pf_u_exp offset:0 atIndex:1];
                         [enc setBuffer:pf_u_off offset:0 atIndex:2];
@@ -1666,8 +1720,9 @@ int main(int argc, char** argv) {
                         [enc setBuffer:xh4 offset:0 atIndex:8];
                         [enc setBuffer:out_b offset:0 atIndex:9];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:10];
+                        [enc setBuffer:vxq_buf offset:w.s0_u8_off atIndex:11];
                     }
-                    int n_tg = (w.qtype == TYPE_VQ15 && K == 512) ? ((M + 15) / 16) : ((M + 7) / 8);
+                    int n_tg = (bqt == TYPE_VQ15 && K == 512) ? ((M + 15) / 16) : ((M + 7) / 8);
                     [enc dispatchThreadgroups:MTLSizeMake(n_tg, B * Q4_TOPK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 };
 
