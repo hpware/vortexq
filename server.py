@@ -520,19 +520,20 @@ def _parse_single_tool_payload(payload: str) -> dict | None:
         return None
     # 1. JSON format: {"name": ..., "arguments": ...}
     if payload.startswith("{"):
-        try:
-            obj = json.loads(payload)
-            name = obj.get("name", "")
-            args_val = obj.get("arguments", {})
-            args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
-            if name:
-                return {
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
-                    "type": "function",
-                    "function": {"name": name, "arguments": args_str},
-                }
-        except Exception:
-            pass
+        for cand in (payload, re.sub(r'""\s*:', '":', payload)):
+            try:
+                obj = json.loads(cand)
+                name = obj.get("name", "")
+                args_val = obj.get("arguments", {})
+                args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
+                if name:
+                    return {
+                        "id": f"call_{uuid.uuid4().hex[:12]}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_str},
+                    }
+            except Exception:
+                pass
     # 2. Qwen XML format: <function=name><parameter=k>v</parameter></function>
     fm = _XML_FUNC_RE.search(payload)
     if fm:
