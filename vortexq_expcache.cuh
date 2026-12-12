@@ -169,11 +169,8 @@ struct ExpertCache {
         }
     }
 
-    // Map count expert IDs in d_ids[0..count-1] -> VRAM slot IDs in-place, streaming only misses!
-    void resolve_and_load(int l, int count, int* d_ids, Qwen4Layer& ql, cudaStream_t stream) {
-        CUDA_CHECK(cudaMemcpyAsync(h_ids, d_ids, (size_t)count * sizeof(int), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-
+    // Resolve count expert IDs already copied into h_ids[0..count-1] -> VRAM slot IDs, streaming only misses!
+    void resolve_and_load_from_host(int l, int count, int* d_ids, Qwen4Layer& ql, cudaStream_t stream) {
         auto& lc = layers[l];
         uint64_t pin_tick = ++tick;
 
@@ -198,14 +195,12 @@ struct ExpertCache {
         for (int mi = 0; mi < n_miss; ++mi) {
             int idx = miss_pos[mi];
             int e = h_ids[idx];
-            // Check if already loaded by an earlier duplicate in this same call
             int existing = lc.exp_to_slot[e];
             if (existing >= 0) {
                 lc.slot_lru[existing] = pin_tick;
                 h_ids[idx] = existing;
                 continue;
             }
-            // Find LRU slot with slot_lru < pin_tick
             int victim = -1;
             uint64_t best_lru = UINT64_MAX;
             for (int s = 0; s < num_slots; ++s) {
@@ -231,6 +226,13 @@ struct ExpertCache {
         }
 
         CUDA_CHECK(cudaMemcpyAsync(d_ids, h_ids, (size_t)count * sizeof(int), cudaMemcpyHostToDevice, stream));
+    }
+
+    // Map count expert IDs in d_ids[0..count-1] -> VRAM slot IDs in-place, streaming only misses!
+    void resolve_and_load(int l, int count, int* d_ids, Qwen4Layer& ql, cudaStream_t stream) {
+        CUDA_CHECK(cudaMemcpyAsync(h_ids, d_ids, (size_t)count * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        resolve_and_load_from_host(l, count, d_ids, ql, stream);
     }
 
     void resolve_and_load_batch(int l, const int* d_n_unique, int* d_u_exp, Qwen4Layer& ql, cudaStream_t stream) {
