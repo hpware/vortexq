@@ -6,18 +6,21 @@ NVCC_FLAGS = -O3 -use_fast_math $(ARCH_FLAGS) -std=c++17
 CLANGXX ?= clang++
 MACOS_FLAGS = -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation
 
-.PHONY: all dense qwen4 macos clean
+.PHONY: all dense qwen4 spark macos clean
 
 all: vortexq vortexq_qwen4
 
 dense: vortexq
 qwen4: vortexq_qwen4
 
+spark:
+	$(NVCC) -O3 -use_fast_math -gencode arch=compute_121,code=sm_121 -std=c++17 vortexq_qwen4.cu -o vortexq_qwen4_spark -lcuda -lnvidia-ml
+
 vortexq: vortexq.cu
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 vortexq_qwen4: vortexq_qwen4.cu vortexq_vision.cuh vortexq_prefill.cuh vortexq_dflash2.cuh vortexq_expcache.cuh
-	$(NVCC) $(NVCC_FLAGS) $< -o $@
+	$(NVCC) $(NVCC_FLAGS) $< -o $@ -lcuda -lnvidia-ml
 
 macos: vortexq_qwen4_metal vortexq_qwen4.metallib
 

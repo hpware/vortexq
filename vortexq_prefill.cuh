@@ -5,6 +5,9 @@
 // and groups active MoE experts across the batch so shared experts are read ONCE!
 
 static constexpr int PF_MAX_B = 32;
+// Row loop over a batch: fully unrolled (register-resident accumulators) when MAXB is a small
+// compile-time bound (multi-slot decode, B<=4); plain runtime loop for prefill chunks (MAXB=32).
+#define VQ6_BLOOP(b, B, MAXB) _Pragma("unroll") for (int b = 0; b < ((MAXB) <= 16 ? (MAXB) : (B)); ++b) if (b < (B))   // sfx: MAXB 16 = static loop (registers, no local-memory spill)
 
 // Batched RHT-256 + int8 quantization: grid=(K/256, B), block=32
 __global__ void rht256_i8_batch_kernel(
@@ -101,20 +104,21 @@ __global__ void hc_inject_add_batch_kernel(half* __restrict__ hc_all, const half
 
 // Batched FP16 GEMM: Y[B, M] = X[B, K] @ W[M, K]^T (loads W ONCE for all B tokens!)
 // grid=((M+7)/8), block=256
+template <int MAXB = PF_MAX_B>
 __global__ void fp16_gemm_batch_kernel(
     int B, int M, int K, const half* __restrict__ W, const half* __restrict__ x_all, float* __restrict__ out_all) {
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row = blockIdx.x * 8 + warp;
     if (row >= M) return;
     const half* wr = W + (size_t)row * K;
-    float acc[PF_MAX_B];
+    float acc[MAXB];
     #pragma unroll
-    for (int b = 0; b < PF_MAX_B; ++b) acc[b] = 0.0f;
+    for (int b = 0; b < MAXB; ++b) acc[b] = 0.0f;
     for (int i = lane; i < K; i += 32) {
         float wv = __half2float(__ldg(wr + i));
-        for (int b = 0; b < B; ++b) acc[b] = fmaf(wv, __half2float(__ldg(x_all + (size_t)b * K + i)), acc[b]);
+        VQ6_BLOOP(b, B, MAXB) acc[b] = fmaf(wv, __half2float(__ldg(x_all + (size_t)b * K + i)), acc[b]);
     }
-    for (int b = 0; b < B; ++b) {
+    VQ6_BLOOP(b, B, MAXB) {
         float a = acc[b];
         for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
         if (lane == 0) out_all[(size_t)b * M + row] = a;
@@ -123,13 +127,14 @@ __global__ void fp16_gemm_batch_kernel(
 
 // Batched VQ4 dp4a GEMM: reads VQ4 weights ONCE for all B <= 16 tokens!
 // grid=((M+7)/8), block=256 (1 row/warp, B tokens in registers)
+template <typename OutT = half, int MAXB = PF_MAX_B>
 __global__ void __launch_bounds__(256) vq4_dp4a_batch_kernel(
     int B, int M, int K,
     const half* __restrict__ s0_all, const half* __restrict__ s1_all,
     const uint32_t* __restrict__ i0_u32, const uint32_t* __restrict__ i1_u32,
     const int* __restrict__ cb4_i1, float cb4_scale,
     const int4* __restrict__ x_i8_all, const float* __restrict__ x_sc_all,
-    half* __restrict__ out_all) {
+    OutT* __restrict__ out_all) {
     __shared__ int sm_cb[256];
     int tid = threadIdx.x;
     sm_cb[tid] = cb4_i1[tid];
@@ -143,9 +148,9 @@ __global__ void __launch_bounds__(256) vq4_dp4a_batch_kernel(
     const uint32_t* ri0 = i0_u32 + (size_t)row * n_u32;
     const uint32_t* ri1 = i1_u32 + (size_t)row * n_u32;
 
-    float acc[PF_MAX_B];
+    float acc[MAXB];
     #pragma unroll
-    for (int b = 0; b < PF_MAX_B; ++b) acc[b] = 0.0f;
+    for (int b = 0; b < MAXB; ++b) acc[b] = 0.0f;
 
     for (int idx = lane; idx < n_u32; idx += 32) {
         int g = idx >> 3, blk = idx >> 4;
@@ -154,7 +159,7 @@ __global__ void __launch_bounds__(256) vq4_dp4a_batch_kernel(
         float s1 = __half2float(__ldg(rs1 + g));
         int c00 = sm_cb[q0 & 255], c01 = sm_cb[(q0 >> 8) & 255], c02 = sm_cb[(q0 >> 16) & 255], c03 = sm_cb[q0 >> 24];
         int c10 = sm_cb[q1 & 255], c11 = sm_cb[(q1 >> 8) & 255], c12 = sm_cb[(q1 >> 16) & 255], c13 = sm_cb[q1 >> 24];
-        for (int b = 0; b < B; ++b) {
+        VQ6_BLOOP(b, B, MAXB) {
             int4 xv = __ldg(x_i8_all + (size_t)b * n_u32 + idx);
             float xsc = __ldg(x_sc_all + (size_t)b * n_blks + blk);
             int d0 = dp4a(c00, xv.x, dp4a(c01, xv.y, dp4a(c02, xv.z, dp4a(c03, xv.w, 0))));
@@ -162,10 +167,10 @@ __global__ void __launch_bounds__(256) vq4_dp4a_batch_kernel(
             acc[b] = fmaf(s0 * xsc, (float)d0, fmaf(s1 * xsc, (float)d1, acc[b]));
         }
     }
-    for (int b = 0; b < B; ++b) {
+    VQ6_BLOOP(b, B, MAXB) {
         float a = acc[b];
         for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
-        if (lane == 0) out_all[(size_t)b * M + row] = __float2half(a * cb4_scale);
+        if (lane == 0) out_all[(size_t)b * M + row] = (OutT)(a * cb4_scale);
     }
 }
 
@@ -223,8 +228,9 @@ __global__ void moe_group_experts_kernel(
 
 // Grouped MoE VQ15 dp4a GEMM: reads each unique active expert ONCE for all tokens routed to it!
 // grid=((M+7)/8, B*Q4_TOPK), block=256
-template <bool U8S = false>
+template <bool U8S = false, int MAXB = PF_MAX_B>
 __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
+    ExpAlt alt,
     int M, int K, bool per_bs_x,
     const int* __restrict__ d_n_unique,
     const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
@@ -245,8 +251,10 @@ __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
     if (row >= M) return;
 
     int expert = u_exp[uid];
+    if (alt.remap) { int c_ = __ldg(alt.remap + expert); if (c_ < 0) { if (c_ <= -VQ6_DCOFF) { expert = -VQ6_DCOFF - c_; scales_all = alt.ds0; base_all = (const uint32_t*)alt.di0; sym_all = (const uint16_t*)alt.di1; s0_u8_all = alt.ds0u8; } else { expert = -1 - c_; scales_all = alt.s0; base_all = (const uint32_t*)alt.i0; sym_all = (const uint16_t*)alt.i1; s0_u8_all = alt.s0u8; } } else expert = c_; }
+
     int off = u_off[uid];
-    int cnt = min(PF_MAX_B, u_cnt[uid]);
+    int cnt = min(MAXB, u_cnt[uid]);
     int n_u32 = K >> 5, n_groups = K >> 7, n_x4 = K >> 4, n_blks = K >> 8;
 
     size_t g_row = (size_t)expert * M + row;
@@ -256,9 +264,9 @@ __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
     const uint32_t* rb = base_all + g_row * n_u32;
     const uint16_t* ry = sym_all + g_row * n_u32;
 
-    int bs_list[PF_MAX_B];
-    float acc[PF_MAX_B];
-    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+    int bs_list[MAXB];
+    float acc[MAXB];
+    VQ6_BLOOP(j, cnt, MAXB) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
 
     for (int idx = lane; idx < n_u32; idx += 32) {
         uint32_t b4 = __ldg(rb + idx);
@@ -273,7 +281,7 @@ __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
             w_packed[2 * k + 0] = (int)((uint32_t)c.x ^ fl);
             w_packed[2 * k + 1] = (int)((uint32_t)c.y ^ fh);
         }
-        for (int j = 0; j < cnt; ++j) {
+        VQ6_BLOOP(j, cnt, MAXB) {
             int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
             const int4* x4 = x_i8_all + (size_t)x_idx * n_x4;
             int4 xa = __ldg(x4 + idx * 2 + 0), xb = __ldg(x4 + idx * 2 + 1);
@@ -283,7 +291,7 @@ __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
             acc[j] = fmaf(s * xsc, (float)d, acc[j]);
         }
     }
-    for (int j = 0; j < cnt; ++j) {
+    VQ6_BLOOP(j, cnt, MAXB) {
         float a = acc[j];
         for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
         if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * out_scale);
@@ -291,8 +299,9 @@ __global__ void __launch_bounds__(256) moe_vq15_dp4a_grouped_kernel(
 }
 
 // Grouped MoE VQ2 dp4a GEMM (edge layers 0 and 39)
-template <bool U8S = false>
+template <bool U8S = false, int MAXB = PF_MAX_B>
 __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
+    ExpAlt alt,
     int M, int K, bool per_bs_x,
     const int* __restrict__ d_n_unique,
     const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
@@ -312,7 +321,9 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
     int row = blockIdx.x * 8 + warp;
     if (row >= M) return;
 
-    int expert = u_exp[uid], off = u_off[uid], cnt = min(PF_MAX_B, u_cnt[uid]);
+    int expert = u_exp[uid], off = u_off[uid], cnt = min(MAXB, u_cnt[uid]);
+    if (alt.remap) { int c_ = __ldg(alt.remap + expert); if (c_ < 0) { if (c_ <= -VQ6_DCOFF) { expert = -VQ6_DCOFF - c_; scales_all = alt.ds0; idx_all = (const uint32_t*)alt.di0; s0_u8_all = alt.ds0u8; } else { expert = -1 - c_; scales_all = alt.s0; idx_all = (const uint32_t*)alt.i0; s0_u8_all = alt.s0u8; } } else expert = c_; }
+
     int n_u32 = K >> 4, n_groups = K >> 7, n_blks = K >> 8;
     size_t g_row = (size_t)expert * M + row;
     const half* rs = U8S ? nullptr : (scales_all + g_row * n_groups);
@@ -320,15 +331,15 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
     float out_scale = U8S ? (cb4_scale * __half2float(__ldg(scales_all + (g_row >> 4))) * (1.0f / 255.0f)) : cb4_scale;
     const uint32_t* ri = idx_all + g_row * n_u32;
 
-    int bs_list[PF_MAX_B];
-    float acc[PF_MAX_B];
-    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+    int bs_list[MAXB];
+    float acc[MAXB];
+    VQ6_BLOOP(j, cnt, MAXB) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
 
     for (int idx = lane; idx < n_u32; idx += 32) {
         uint32_t q = __ldg(ri + idx);
         float s = U8S ? (float)__ldg(rsu + (idx >> 3)) : __half2float(__ldg(rs + (idx >> 3)));
         int c0 = sm_cb[q & 255], c1 = sm_cb[(q >> 8) & 255], c2 = sm_cb[(q >> 16) & 255], c3 = sm_cb[q >> 24];
-        for (int j = 0; j < cnt; ++j) {
+        VQ6_BLOOP(j, cnt, MAXB) {
             int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
             int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
             float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
@@ -336,7 +347,7 @@ __global__ void __launch_bounds__(256) moe_vq2_dp4a_grouped_kernel(
             acc[j] = fmaf(s * xsc, (float)d, acc[j]);
         }
     }
-    for (int j = 0; j < cnt; ++j) {
+    VQ6_BLOOP(j, cnt, MAXB) {
         float a = acc[j];
         for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
         if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * out_scale);
@@ -375,6 +386,7 @@ __global__ void la_conv1d_silu_batch_kernel(
 
 // Batched Register-Resident Gated DeltaNet across B tokens:
 // Loads S[128, 128] ONCE into registers, steps all B tokens in-register, stores S ONCE!
+// Loops over dk are fully unrolled so s_reg stays in registers (partial unrolling put it in local memory).
 // grid=(Q4_LA_VH=32), block=128
 __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
     int B,
@@ -392,7 +404,7 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
 
     float* S = state + (size_t)vh * 128 * 128;
     float s_reg[128];
-    #pragma unroll 4
+    #pragma unroll
     for (int dk = 0; dk < 128; ++dk) s_reg[dk] = S[dk * 128 + dv];
 
     float A_exp = __expf(A_log[vh]);
@@ -428,7 +440,7 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
         float decay = __expf(-A_exp * sp);
 
         float kv_mem = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int dk = 0; dk < 128; ++dk) {
             float sv = s_reg[dk] * decay;
             s_reg[dk] = sv;
@@ -436,7 +448,7 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
         }
         float delta = (vv - kv_mem) * beta;
         float o_val = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int dk = 0; dk < 128; ++dk) {
             float sv = fmaf(sk[dk], delta, s_reg[dk]);
             s_reg[dk] = sv;
@@ -453,13 +465,13 @@ __global__ void __launch_bounds__(128) gated_delta_rule_batch_kernel(
         out_all[(size_t)b * Q4_LA_V + vh * 128 + dv] = __float2half(o_val * rms_inv * nw * g);
         if (snap_state && b + 1 < B) {
             float* ss = snap_state + (size_t)b * Q4_LA_VH * 128 * 128 + (size_t)vh * 128 * 128;
-            #pragma unroll 4
+            #pragma unroll
             for (int dk = 0; dk < 128; ++dk) ss[dk * 128 + dv] = s_reg[dk];
         }
         __syncthreads();
     }
 
-    #pragma unroll 4
+    #pragma unroll
     for (int dk = 0; dk < 128; ++dk) S[dk * 128 + dv] = s_reg[dk];
 }
 
@@ -490,8 +502,9 @@ __global__ void mtp_rmsnorm_1p_kernel(
 }
 
 // Grouped MoE VQ4 dp4a GEMM (RCO high-precision down_proj / sensitive layers)
-template <bool U8S = false>
+template <bool U8S = false, int MAXB = PF_MAX_B>
 __global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
+    ExpAlt alt,
     int M, int K, bool per_bs_x,
     const int* __restrict__ d_n_unique,
     const int* __restrict__ u_exp, const int* __restrict__ u_off, const int* __restrict__ u_cnt,
@@ -513,7 +526,9 @@ __global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
     int row = blockIdx.x * 8 + warp;
     if (row >= M) return;
 
-    int expert = u_exp[uid], off = u_off[uid], cnt = min(PF_MAX_B, u_cnt[uid]);
+    int expert = u_exp[uid], off = u_off[uid], cnt = min(MAXB, u_cnt[uid]);
+    if (alt.remap) { int c_ = __ldg(alt.remap + expert); if (c_ < 0) { if (c_ <= -VQ6_DCOFF) { expert = -VQ6_DCOFF - c_; s0_all = alt.ds0; s1_all = alt.ds1; i0_all = (const uint32_t*)alt.di0; i1_all = (const uint32_t*)alt.di1; s0_u8_all = alt.ds0u8; s1_u8_all = alt.ds1u8; } else { expert = -1 - c_; s0_all = alt.s0; s1_all = alt.s1; i0_all = (const uint32_t*)alt.i0; i1_all = (const uint32_t*)alt.i1; s0_u8_all = alt.s0u8; s1_u8_all = alt.s1u8; } } else expert = c_; }
+
     int n_u32 = K >> 4, n_groups = K >> 7, n_blks = K >> 8;
     size_t g_row = (size_t)expert * M + row;
     size_t row_off_g = g_row * n_groups;
@@ -527,9 +542,9 @@ __global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
     const uint32_t* ri0 = i0_all + row_off_u;
     const uint32_t* ri1 = i1_all + row_off_u;
 
-    int bs_list[PF_MAX_B];
-    float acc[PF_MAX_B];
-    for (int j = 0; j < cnt; ++j) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
+    int bs_list[MAXB];
+    float acc[MAXB];
+    VQ6_BLOOP(j, cnt, MAXB) { bs_list[j] = g_bs[off + j]; acc[j] = 0.0f; }
 
     for (int idx = lane; idx < n_u32; idx += 32) {
         int g = idx >> 3;
@@ -538,7 +553,7 @@ __global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
         float s1 = U8S ? ((float)__ldg(rsu1 + g) * bm1) : __half2float(__ldg(rs1 + g));
         int c00 = sm_cb[q0 & 255], c01 = sm_cb[(q0 >> 8) & 255], c02 = sm_cb[(q0 >> 16) & 255], c03 = sm_cb[q0 >> 24];
         int c10 = sm_cb[q1 & 255], c11 = sm_cb[(q1 >> 8) & 255], c12 = sm_cb[(q1 >> 16) & 255], c13 = sm_cb[q1 >> 24];
-        for (int j = 0; j < cnt; ++j) {
+        VQ6_BLOOP(j, cnt, MAXB) {
             int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
             int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
             float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
@@ -547,7 +562,7 @@ __global__ void __launch_bounds__(256) moe_vq4_dp4a_grouped_kernel(
             acc[j] = fmaf(s0 * xsc, (float)d0, fmaf(s1 * xsc, (float)d1, acc[j]));
         }
     }
-    for (int j = 0; j < cnt; ++j) {
+    VQ6_BLOOP(j, cnt, MAXB) {
         float a = acc[j];
         for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xffffffffu, a, m);
         if (lane == 0) out_all[(size_t)bs_list[j] * M + row] = __float2half(a * cb4_scale);

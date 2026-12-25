@@ -38,8 +38,11 @@ VQ_K = 256
 TYPE_VQ15 = 15
 TYPE_VQ2 = 2
 TYPE_VQ4 = 4
+TYPE_VQ6 = 6
+TYPE_MOE_MIXED = 20
 TYPE_FP16 = 16
 TYPE_FP32 = 32
+TYPE_U8_BIT = 64
 
 
 def make_hadamard_signs(seed: int = 20260405) -> np.ndarray:
@@ -202,6 +205,19 @@ def quantize_group_vq4(
 
 
 @torch.no_grad()
+def quantize_group_vq6(
+    w_rot: torch.Tensor,
+    cb4: torch.Tensor,
+    cb4_t: torch.Tensor,
+    cb4_sq: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    s0, i0, r0 = quantize_group_vq2(w_rot, cb4, cb4_t, cb4_sq, refine_steps=2)
+    s1, i1, r1 = quantize_group_vq2(w_rot - r0, cb4, cb4_t, cb4_sq, refine_steps=2)
+    s2, i2, r2 = quantize_group_vq2(w_rot - r0 - r1, cb4, cb4_t, cb4_sq, refine_steps=2)
+    return s0, i0, s1, i1, s2, i2, r0 + r1 + r2
+
+
+@torch.no_grad()
 def compress_matrix(
     w: torch.Tensor,
     mode: int,
@@ -354,7 +370,12 @@ def compress_matrix(
         i1_all = torch.empty((m, n_groups, 32), dtype=torch.uint8, device=dev)
         for g in range(n_groups):
             c0, c1 = g * GROUP_SIZE, (g + 1) * GROUP_SIZE
-            s0, i0, s1, i1, recon = quantize_group_vq4(w_work[:, c0:c1], cb4, cb4_t, cb4_sq)
+            wg = w_work[:, c0:c1]
+            s0, i0, s1, i1, recon = quantize_group_vq4(wg, cb4, cb4_t, cb4_sq)
+            if h_inv_chol is not None and c1 < k:
+                d_inv = torch.linalg.inv(h_inv_chol[c0:c1, c0:c1])
+                err_g = (wg - recon) @ d_inv
+                w_work[:, c1:] -= err_g @ h_inv_chol[c0:c1, c1:]
             s0_all[:, g] = s0
             s1_all[:, g] = s1
             i0_all[:, g] = i0
@@ -366,6 +387,39 @@ def compress_matrix(
             + s1_all.cpu().numpy().tobytes()
             + i0_all.cpu().numpy().tobytes()
             + i1_all.cpu().numpy().tobytes()
+        )
+    elif mode == TYPE_VQ6:
+        cb4_t = cb4.t().contiguous()
+        cb4_sq = (cb4 * cb4).sum(dim=-1)
+        s0_all = torch.empty((m, n_groups), dtype=torch.float16, device=dev)
+        s1_all = torch.empty((m, n_groups), dtype=torch.float16, device=dev)
+        s2_all = torch.empty((m, n_groups), dtype=torch.float16, device=dev)
+        i0_all = torch.empty((m, n_groups, 32), dtype=torch.uint8, device=dev)
+        i1_all = torch.empty((m, n_groups, 32), dtype=torch.uint8, device=dev)
+        i2_all = torch.empty((m, n_groups, 32), dtype=torch.uint8, device=dev)
+        for g in range(n_groups):
+            c0, c1 = g * GROUP_SIZE, (g + 1) * GROUP_SIZE
+            wg = w_work[:, c0:c1]
+            s0, i0, s1, i1, s2, i2, recon = quantize_group_vq6(wg, cb4, cb4_t, cb4_sq)
+            if h_inv_chol is not None and c1 < k:
+                d_inv = torch.linalg.inv(h_inv_chol[c0:c1, c0:c1])
+                err_g = (wg - recon) @ d_inv
+                w_work[:, c1:] -= err_g @ h_inv_chol[c0:c1, c1:]
+            s0_all[:, g] = s0
+            s1_all[:, g] = s1
+            s2_all[:, g] = s2
+            i0_all[:, g] = i0
+            i1_all[:, g] = i1
+            i2_all[:, g] = i2
+            diff = w_rot[:, c0:c1] - recon
+            err_sq_total += float((diff * diff).sum().item())
+        payload = (
+            s0_all.cpu().numpy().tobytes()
+            + s1_all.cpu().numpy().tobytes()
+            + s2_all.cpu().numpy().tobytes()
+            + i0_all.cpu().numpy().tobytes()
+            + i1_all.cpu().numpy().tobytes()
+            + i2_all.cpu().numpy().tobytes()
         )
     else:
         raise ValueError(f"Unsupported mode: {mode}")
