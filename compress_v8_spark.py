@@ -157,13 +157,16 @@ def compress_experts_batched(
     signs: torch.Tensor,
     h256: torch.Tensor,
     h_inv_chol: torch.Tensor | None = None,
+    cb8_base: torch.Tensor | None = None,
+    cb8_base_n2: torch.Tensor | None = None,
+    fast_mod=None,
 ) -> tuple[list[bytes], int, float]:
     """Batched GPU compression for [N_e, R_e, K] expert tensors (VQ15/VQ2/VQ4/VQ6 u8 + Q8 + BF16)."""
     dev = cb4.device
     N_e, R_e, K = w_batch.shape
     R = N_e * R_e
     ng = K // vxq.GROUP_SIZE
-    w_rot = vxq.apply_rht_256(w_batch.reshape(R, K).to(dev, dtype=torch.float32), signs, h256)
+    w_rot = vxq.apply_rht_256(w_batch.reshape(R, K).to(dev, dtype=torch.float32), signs, h256).contiguous()
     orig_e = float((w_rot * w_rot).sum().item())
 
     if mode == TYPE_BF16:
@@ -190,6 +193,35 @@ def compress_experts_batched(
         ]
         snr = 10.0 * float(np.log10(max(orig_e, 1e-12) / max(err_e, 1e-12)))
         return slices, TYPE_Q8, snr
+
+    # Fast fused CUDA path (no Hessian LDLQ): ~100-200x faster on T4/L4/A100/Blackwell
+    if fast_mod is not None and h_inv_chol is None and dev.type == "cuda":
+        if mode == vxq.TYPE_VQ15 and cb8_base is not None and cb8_base_n2 is not None:
+            s_all, b_all, y_all, err_t = fast_mod.vq15_quantize_cuda(w_rot, cb8_base, cb8_base_n2)
+            err_e = float(err_t.item())
+            s_np = s_all.view(N_e, R_e, ng).cpu().numpy()
+            b_np = b_all.view(N_e, R_e, ng, 16).cpu().numpy()
+            y_np = y_all.view(N_e, R_e, ng, 8).cpu().numpy()
+            slices = [
+                quantize_scales_u8(s_np[e]) + np.ascontiguousarray(b_np[e]).tobytes() + np.ascontiguousarray(y_np[e]).tobytes()
+                for e in range(N_e)
+            ]
+            snr = 10.0 * float(np.log10(max(orig_e, 1e-12) / max(err_e, 1e-12)))
+            return slices, (mode | vxq.TYPE_U8_BIT), snr
+        if mode in (vxq.TYPE_VQ2, vxq.TYPE_VQ4, vxq.TYPE_VQ6):
+            n_stages = 1 if mode == vxq.TYPE_VQ2 else (2 if mode == vxq.TYPE_VQ4 else 3)
+            refine = 3 if mode == vxq.TYPE_VQ2 else 2
+            s_st, i_st, err_t = fast_mod.vq4d_quantize_cuda(w_rot, cb4, cb4_n2, n_stages, refine)
+            err_e = float(err_t.item())
+            s_np = s_st.view(n_stages, N_e, R_e, ng).cpu().numpy()
+            i_np = i_st.view(n_stages, N_e, R_e, ng, 32).cpu().numpy()
+            slices = []
+            for e in range(N_e):
+                parts = [quantize_scales_u8(s_np[st][e]) for st in range(n_stages)]
+                parts.extend(np.ascontiguousarray(i_np[st][e]).tobytes() for st in range(n_stages))
+                slices.append(b"".join(parts))
+            snr = 10.0 * float(np.log10(max(orig_e, 1e-12) / max(err_e, 1e-12)))
+            return slices, (mode | vxq.TYPE_U8_BIT), snr
 
     w_work = w_rot.clone()
     err_e = 0.0

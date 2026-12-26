@@ -270,7 +270,7 @@ def main():
     ap.add_argument("--max-layers", type=int, default=40, help="Limit layers for dry-run / testing (default: all 40)")
     ap.add_argument("--pack-engram", action="store_true", help="Also pack shards 47 & 48 into engram.int4 (~92 GiB)")
     ap.add_argument("--hf-repo", default="", help="Optional HuggingFace repo ID to upload finished .vxq")
-    ap.add_argument("--batch-size", type=int, default=4, help="Experts per GPU batch (default: 4, safe on 15GB T4)")
+    ap.add_argument("--batch-size", type=int, default=16, help="Experts per GPU batch (default: 16 w/ fused CUDA kernel)")
     ap.add_argument("--seed", type=int, default=20260405)
     args = ap.parse_args()
 
@@ -298,13 +298,20 @@ def main():
     h128 = vxq.hadamard_matrix_128(dev)
 
     print("[ds41] Training Gaussian RHT-256 cb4 & cb8 codebooks...", flush=True)
-    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev))
-    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev))
+    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev)).contiguous()
+    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev)).contiguous()
+    cb8_n2 = cb8.pow(2).sum(dim=-1).contiguous()
     h8_signs = vxq.hadamard_sym16(dev)
     all_cb8 = (cb8.unsqueeze(1) * h8_signs.unsqueeze(0)).reshape(4096, 8)
     all_cb8_n2 = all_cb8.pow(2).sum(dim=-1)
-    cb4_n2 = cb4.pow(2).sum(dim=-1)
+    cb4_n2 = cb4.pow(2).sum(dim=-1).contiguous()
     cb4_t = cb4.t().contiguous()
+    fast_mod = None
+    if dev.type == "cuda":
+        import vq_fast_cuda
+        print("[ds41] Compiling fused WHT-8 VQ1.5 / VQ2 / VQ4 CUDA kernels...", flush=True)
+        fast_mod = vq_fast_cuda.get_module()
+        print("[ds41] Fused CUDA kernels ready!", flush=True)
 
     num_layers = min(args.max_layers, int(tc["num_hidden_layers"]))
     num_experts = int(tc["n_routed_experts"])
@@ -460,7 +467,8 @@ def main():
                 w_b = torch.stack(batch, dim=0)
                 del batch
                 sub_sl, qt_st, snr = compress_experts_batched(
-                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256
+                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256,
+                    cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
                 )
                 del w_b
                 gu_snrs.append(snr)
@@ -489,7 +497,8 @@ def main():
                 w_b = torch.stack(batch, dim=0)
                 del batch
                 sub_sl, qt_st, snr = compress_experts_batched(
-                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256
+                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256,
+                    cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
                 )
                 del w_b
                 dn_snrs.append(snr)
