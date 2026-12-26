@@ -270,11 +270,16 @@ def main():
     ap.add_argument("--max-layers", type=int, default=40, help="Limit layers for dry-run / testing (default: all 40)")
     ap.add_argument("--pack-engram", action="store_true", help="Also pack shards 47 & 48 into engram.int4 (~92 GiB)")
     ap.add_argument("--hf-repo", default="", help="Optional HuggingFace repo ID to upload finished .vxq")
+    ap.add_argument("--batch-size", type=int, default=4, help="Experts per GPU batch (default: 4, safe on 15GB T4)")
     ap.add_argument("--seed", type=int, default=20260405)
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.hf_repo:
+        from huggingface_hub import HfApi
+        HfApi().create_repo(args.hf_repo, repo_type="model", exist_ok=True)
+        print(f"[ds41] Verified HF repo: {args.hf_repo}", flush=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     lut = FP4_E2M1_LUT.to(dev)
     spec = DS41_PROFILES[args.profile]
@@ -425,17 +430,26 @@ def main():
         gu_plan = assign_layer_plan(gate_norms, spec["gu"])
         dn_plan = assign_layer_plan(gate_norms, spec["dn"])
 
-        # Batched GPU compression (16 experts per batch keeps VRAM <= ~4 GiB)
+        def pack_mixed_blob(slices: list[bytes | None], qtypes: list[int]) -> bytes:
+            buf = bytearray(num_experts * 16)
+            for e in range(num_experts):
+                pad = (64 - (len(buf) % 64)) % 64
+                if pad:
+                    buf.extend(b"\x00" * pad)
+                off = len(buf)
+                struct.pack_into("<QII", buf, e * 16, off, qtypes[e], 0)
+                buf.extend(slices[e])
+            return bytes(buf)
+
+        bs = max(1, args.batch_size)
+        # 1) Gate+Up experts -> write & free immediately to keep host RAM < 2.5 GiB
         gu_slices: list[bytes | None] = [None] * num_experts
         gu_qtypes = [0] * num_experts
-        dn_slices: list[bytes | None] = [None] * num_experts
-        dn_qtypes = [0] * num_experts
-        gu_snrs, dn_snrs = [], []
-
+        gu_snrs = []
         for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
             gu_ids = np.where(gu_plan == qt_base)[0]
-            for c0 in range(0, len(gu_ids), 16):
-                sub_ids = gu_ids[c0 : c0 + 16]
+            for c0 in range(0, len(gu_ids), bs):
+                sub_ids = gu_ids[c0 : c0 + bs]
                 batch = []
                 for eid in sub_ids:
                     ep = f"{lp}.ffn.experts.{int(eid)}"
@@ -453,10 +467,21 @@ def main():
                 for k_i, eid in enumerate(sub_ids):
                     gu_slices[int(eid)] = sub_sl[k_i]
                     gu_qtypes[int(eid)] = qt_st
+        gu_blob = pack_mixed_blob(gu_slices, gu_qtypes)
+        del gu_slices
+        gu_gb = len(gu_blob) / 1e9
+        writer.add_tensor(f"L{li}.moe.gu", vxq.TYPE_MOE_MIXED, num_experts * 4608, 5120, gu_blob)
+        del gu_blob
+        torch.cuda.empty_cache()
 
+        # 2) Down experts -> write & free immediately
+        dn_slices: list[bytes | None] = [None] * num_experts
+        dn_qtypes = [0] * num_experts
+        dn_snrs = []
+        for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
             dn_ids = np.where(dn_plan == qt_base)[0]
-            for c0 in range(0, len(dn_ids), 16):
-                sub_ids = dn_ids[c0 : c0 + 16]
+            for c0 in range(0, len(dn_ids), bs):
+                sub_ids = dn_ids[c0 : c0 + bs]
                 batch = []
                 for eid in sub_ids:
                     ep = f"{lp}.ffn.experts.{int(eid)}"
@@ -471,25 +496,11 @@ def main():
                 for k_i, eid in enumerate(sub_ids):
                     dn_slices[int(eid)] = sub_sl[k_i]
                     dn_qtypes[int(eid)] = qt_st
-
-        def pack_mixed_blob(slices: list[bytes | None], qtypes: list[int]) -> bytes:
-            buf = bytearray(num_experts * 16)
-            for e in range(num_experts):
-                pad = (64 - (len(buf) % 64)) % 64
-                if pad:
-                    buf.extend(b"\x00" * pad)
-                off = len(buf)
-                struct.pack_into("<QII", buf, e * 16, off, qtypes[e], 0)
-                buf.extend(slices[e])
-            return bytes(buf)
-
-        gu_blob = pack_mixed_blob(gu_slices, gu_qtypes)
         dn_blob = pack_mixed_blob(dn_slices, dn_qtypes)
-        del gu_slices, dn_slices
-        writer.add_tensor(f"L{li}.moe.gu", vxq.TYPE_MOE_MIXED, num_experts * 4608, 5120, gu_blob)
+        del dn_slices
+        dn_gb = len(dn_blob) / 1e9
         writer.add_tensor(f"L{li}.moe.dn", vxq.TYPE_MOE_MIXED, num_experts * 5120, 2304, dn_blob)
-        gu_gb, dn_gb = len(gu_blob) / 1e9, len(dn_blob) / 1e9
-        del gu_blob, dn_blob
+        del dn_blob
         torch.cuda.empty_cache()
 
         keep = tuple(f"layers.{j}." for j in range(li + 1, num_layers)) + ("head.", "norm.")

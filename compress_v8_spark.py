@@ -81,22 +81,28 @@ def apply_rht_auto(W_f32: torch.Tensor, signs: torch.Tensor, h256: torch.Tensor,
 
 @torch.no_grad()
 def quantize_q8_rotated(W_f32: torch.Tensor, signs: torch.Tensor, h256: torch.Tensor, h128: torch.Tensor | None = None) -> tuple[bytes, float]:
-    """Group-128 symmetric INT8 in RHT space: [s0 (M*ng*fp16), q_i8 (M*K*int8)]."""
+    """Group-128 symmetric INT8 in RHT space: [s0 (M*ng*fp16), q_i8 (M*K*int8)]. Chunked for low VRAM."""
     M, K = W_f32.shape
     ng = K // vxq.GROUP_SIZE
-    W_rot = apply_rht_auto(W_f32, signs, h256, h128)
-    Wg = W_rot.reshape(M, ng, vxq.GROUP_SIZE)
-    amax = Wg.abs().amax(dim=-1).clamp(min=1e-8)
-    s0 = (amax / 127.0).to(torch.float16)
-    s0_f = s0.float().unsqueeze(-1)
-    q = torch.clamp(torch.round(Wg / s0_f), -127, 127).to(torch.int8)
-    recon = q.float() * s0_f
-    err = float((Wg - recon).pow(2).sum().item())
-    sig = float(Wg.pow(2).sum().item())
+    s0_out = np.empty((M, ng), dtype=np.float16)
+    q_out = np.empty((M, K), dtype=np.int8)
+    err, sig = 0.0, 0.0
+    chunk = 16384
+    for r0 in range(0, M, chunk):
+        r1 = min(M, r0 + chunk)
+        W_rot = apply_rht_auto(W_f32[r0:r1], signs, h256, h128)
+        Wg = W_rot.reshape(r1 - r0, ng, vxq.GROUP_SIZE)
+        amax = Wg.abs().amax(dim=-1).clamp(min=1e-8)
+        s0 = (amax / 127.0).to(torch.float16)
+        s0_f = s0.float().unsqueeze(-1)
+        q = torch.clamp(torch.round(Wg / s0_f), -127, 127).to(torch.int8)
+        err += float((Wg - q.float() * s0_f).pow(2).sum().item())
+        sig += float(Wg.pow(2).sum().item())
+        s0_out[r0:r1] = s0.cpu().numpy()
+        q_out[r0:r1] = q.reshape(r1 - r0, K).cpu().numpy()
+        del W_rot, Wg, amax, s0, s0_f, q
     snr = 10.0 * float(np.log10(max(sig, 1e-12) / max(err, 1e-12)))
-    payload = np.ascontiguousarray(s0.cpu().numpy(), dtype=np.float16).tobytes()
-    payload += np.ascontiguousarray(q.reshape(M, K).cpu().numpy(), dtype=np.int8).tobytes()
-    return payload, snr
+    return s0_out.tobytes() + q_out.tobytes(), snr
 
 
 @torch.no_grad()
@@ -236,17 +242,26 @@ def compress_experts_batched(
         i_np = i_all.view(N_e, R_e, ng, 32).cpu().numpy()
         slices = [quantize_scales_u8(s_np[e]) + np.ascontiguousarray(i_np[e]).tobytes() for e in range(N_e)]
     else:
-        eff_t = all_cb8.t().contiguous()
+        use_fp16_tc = (dev.type == "cuda")
+        eff_t = all_cb8.half().t().contiguous() if use_fp16_tc else all_cb8.t().contiguous()
+        eff_n2 = all_cb8_n2.half() if use_fp16_tc else all_cb8_n2
         s_all = torch.empty((R, ng), dtype=torch.float16, device=dev)
         b_all = torch.empty((R, ng, 16), dtype=torch.uint8, device=dev)
         y_all = torch.empty((R, ng, 8), dtype=torch.uint8, device=dev)
+        v_chunk = 32768
         for g in range(ng):
             c0, c1 = g * vxq.GROUP_SIZE, (g + 1) * vxq.GROUP_SIZE
             wg = w_work[:, c0:c1]
             sc = torch.sqrt((wg * wg).mean(dim=-1)).clamp(min=1e-6)
             for _ in range(2):
                 normed = (wg / sc.unsqueeze(-1)).reshape(R * 16, 8)
-                idx = (all_cb8_n2.unsqueeze(0) - 2.0 * (normed @ eff_t)).argmin(dim=-1).reshape(R, 16)
+                idx_flat = torch.empty(normed.shape[0], dtype=torch.int32, device=dev)
+                for vs in range(0, normed.shape[0], v_chunk):
+                    vb = normed[vs : vs + v_chunk]
+                    if use_fp16_tc:
+                        vb = vb.half()
+                    idx_flat[vs : vs + v_chunk] = (eff_n2.unsqueeze(0) - 2.0 * (vb @ eff_t)).argmin(dim=-1).to(torch.int32)
+                idx = idx_flat.reshape(R, 16)
                 q_unit = all_cb8[idx.long()].reshape(R, 128)
                 sc = ((wg * q_unit).sum(dim=-1) / (q_unit * q_unit).sum(dim=-1).clamp(min=1e-6)).clamp(min=1e-6)
             sc_h = sc.to(torch.float16)
