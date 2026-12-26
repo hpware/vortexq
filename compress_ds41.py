@@ -3,24 +3,24 @@
 VortexQ v8 Shard-Streaming Compressor for DeepSeek-V4.1-Flash-1214 (763B / 475 GiB)
 ===================================================================================
 Compresses `deepseek-ai/DeepSeek-V4.1-Flash-1214` layer-by-layer (streaming 1-2
-safetensors shards at a time, ~10 GiB peak RAM/VRAM, optional --stream-delete so it
+safetensors shards at a time, ~12 GiB peak RAM/VRAM, optional --stream-delete so it
 runs cleanly on Google Colab H100/A100 or a single 128 GB DGX Spark):
 
-  - Profile `115gb` (DS41-v8-spark-115gb.vxq):
-      Q8/BF16 dense/CSA2/embed/lm_head (~10 GiB)
+  - Profile `115gb` (DeepSeek-V4.1-Flash-1214-v8-spark-115gb.vxq):
+      BF16 embed + Q8 dense/CSA2/lm_head (~10 GiB)
       + GEMQ per-expert mixed MoE: 32/384 VQ4 + 64/384 VQ2 + 288/384 VQ1.5 (~104 GiB)
-      -> ~114 GiB neural backbone (fits 100% resident on 128 GB DGX Spark!)
-  - Profile `96gb` (DS41-v8-spark-96gb.vxq):
+      -> ~114 GiB neural backbone (fits 100% resident on 128 GB DGX Spark)
+  - Profile `96gb` (DeepSeek-V4.1-Flash-1214-v8-spark-96gb.vxq):
       Q8 dense/CSA2/embed/lm_head (~10 GiB)
       + GEMQ per-expert mixed MoE: 16/384 VQ4 + 48/384 VQ2 + 320/384 VQ1.5 (~86 GiB)
-      -> ~96 GiB neural backbone (fits 96 GB RTX PRO 6000 or 128 GB Spark w/ extra headroom!)
+      -> ~96 GiB neural backbone (fits 96 GB PRO 6000 or 128 GB Spark w/ extra headroom)
 
 Engram 4-gram tables (shards 47 & 48, ~183 GiB) are skipped during backbone compression
 and can be extracted separately via `--pack-engram` into a zero-RAM NVMe SSD file
 (`DeepSeek-V4.1-Flash-1214-engram.int4`, ~92 GiB).
 
 Usage on Colab (H100/A100) or DGX Spark:
-  python3 compress_ds41.py --profile 115gb --out-dir ./models --stream-delete
+  python3 compress_ds41.py --profile 96gb --out-dir ./models --stream-delete --hf-repo yuanhau/DeepSeek-V4.1-Flash-1214-VortexQ
 """
 from __future__ import annotations
 
@@ -30,7 +30,8 @@ import os
 import struct
 import sys
 import time
-import urllib.request
+from pathlib import Path
+
 import numpy as np
 import torch
 
@@ -39,7 +40,7 @@ import compress as vxq
 from compress_v8_spark import (
     TYPE_BF16,
     TYPE_Q8,
-    convert_vq_payload_to_u8,
+    compress_experts_batched,
     pack_bf16_matrix,
     quantize_q8_rotated,
 )
@@ -56,7 +57,6 @@ DS41_PROFILES = {
         "embed": TYPE_BF16,
         "lm_head": TYPE_Q8,
         "dense": TYPE_Q8,
-        # Out of 384 experts per layer (ordered by salience proxy = gate_norm * weight_frobenius)
         "gu": [(vxq.TYPE_VQ4, 32), (vxq.TYPE_VQ2, 64), (vxq.TYPE_VQ15, 288)],
         "dn": [(vxq.TYPE_VQ4, 48), (vxq.TYPE_VQ2, 80), (vxq.TYPE_VQ15, 256)],
     },
@@ -94,7 +94,7 @@ def dequant_mxfp4(w_i8: torch.Tensor, scale_u8: torch.Tensor, lut: torch.Tensor)
     unpacked = torch.empty((M, K), dtype=torch.float32, device=w_i8.device)
     unpacked[:, 0::2] = lut[lo]
     unpacked[:, 1::2] = lut[hi]
-    sc = dequant_ue8m0(scale_u8)  # [M, K//32]
+    sc = dequant_ue8m0(scale_u8)
     return (unpacked.view(M, K // 32, 32) * sc.unsqueeze(-1)).view(M, K)
 
 
@@ -108,7 +108,7 @@ def dequant_mxfp8(w_fp8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
     """
     M, K = w_fp8.shape
     wf = w_fp8.to(torch.float32)
-    sc = dequant_ue8m0(scale_u8)  # [M//32, K//32]
+    sc = dequant_ue8m0(scale_u8)
     return (wf.view(M // 32, 32, K // 32, 32) * sc[:, None, :, None]).view(M, K)
 
 
@@ -135,6 +135,17 @@ class ShardStreamer:
         p = hf_hub_download(self.repo_or_dir, fname, local_dir=self.cache_dir)
         with open(p) as f:
             return json.load(f)
+
+    def ensure_tokenizer_files(self) -> Path:
+        if self.is_local:
+            return Path(self.repo_or_dir)
+        from huggingface_hub import hf_hub_download
+        for fname in ("tokenizer.json", "tokenizer_config.json"):
+            try:
+                hf_hub_download(self.repo_or_dir, fname, local_dir=self.cache_dir)
+            except Exception:
+                pass
+        return Path(self.cache_dir)
 
     def _shard_path(self, shard_name: str) -> str:
         if self.is_local:
@@ -189,11 +200,10 @@ def assign_layer_plan(scores: np.ndarray, spec: list[tuple[int, int]]) -> np.nda
     return plan
 
 
-def pack_engram_int4(streamer: ShardStreamer, out_path: str, dev: torch.device):
+def pack_engram_int4(streamer: ShardStreamer, out_path: Path, dev: torch.device):
     """Extract Engram shards 47 & 48 into a compact NVMe-streamable INT4 file (~92 GiB)."""
     print(f"[ds41-engram] Packing Engram tables -> {out_path}", flush=True)
     with open(out_path, "wb") as f:
-        # Header: magic "ENG4", version=1, num_tables=2
         f.write(struct.pack("<4sII", b"ENG4", 1, 2))
         for li in (1, 14):
             w_name = f"layers.{li}.engram.embed.weight"
@@ -211,13 +221,11 @@ def pack_engram_int4(streamer: ShardStreamer, out_path: str, dev: torch.device):
                     end = min(N, off + chunk)
                     wc = w_slice[off:end, :].to(dev, dtype=torch.float32)
                     sc = dequant_ue8m0(s_slice[off:end, :].to(dev))
-                    # Broadcast scale along D if block-scaled
                     if sc.shape[1] != D:
                         blk = D // sc.shape[1]
                         wf = (wc.view(-1, sc.shape[1], blk) * sc.unsqueeze(-1)).view(-1, D)
                     else:
                         wf = wc * sc
-                    # Symmetric per-row INT4 packing: [fp16 row_scale, D//2 uint8 nibbles]
                     rmax = wf.abs().amax(dim=-1).clamp(min=1e-8)
                     rs = (rmax / 7.0).to(torch.float16)
                     q = torch.clamp(torch.round(wf / rs.float().unsqueeze(-1)), -7, 7).to(torch.int8) + 8
@@ -227,63 +235,81 @@ def pack_engram_int4(streamer: ShardStreamer, out_path: str, dev: torch.device):
                     out_rows = np.concatenate([rs_np, pk_np], axis=1)
                     f.write(np.ascontiguousarray(out_rows).tobytes())
             streamer.release_shards_not_needed(())
-    print(f"[ds41-engram] Done: {os.path.getsize(out_path)/(1024**3):.2f} GiB", flush=True)
+    print(f"[ds41-engram] Done: {out_path.stat().st_size/(1024**3):.2f} GiB", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description="Shard-streaming VortexQ v8 compressor for DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
-    ap.add_argument("--profile", default="115gb", choices=list(DS41_PROFILES))
+    ap.add_argument("--profile", default="96gb", choices=list(DS41_PROFILES))
     ap.add_argument("--out-dir", default="./models")
     ap.add_argument("--cache-dir", default="/tmp/ds41_shards")
     ap.add_argument("--stream-delete", action="store_true", help="Delete each downloaded shard after compressing it (essential for Colab)")
     ap.add_argument("--max-layers", type=int, default=40, help="Limit layers for dry-run / testing (default: all 40)")
     ap.add_argument("--pack-engram", action="store_true", help="Also pack shards 47 & 48 into engram.int4 (~92 GiB)")
-    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--hf-repo", default="", help="Optional HuggingFace repo ID to upload finished .vxq")
+    ap.add_argument("--seed", type=int, default=20260405)
     args = ap.parse_args()
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     lut = FP4_E2M1_LUT.to(dev)
     spec = DS41_PROFILES[args.profile]
-    out_path = os.path.join(args.out_dir, spec["file"])
+    out_path = out_dir / spec["file"]
 
     print(f"[ds41] Device: {dev} | Profile: {args.profile} | Output: {out_path}", flush=True)
     streamer = ShardStreamer(args.model, args.cache_dir, stream_delete=args.stream_delete)
-    tc = streamer.config["text_config"]
+    tc = streamer.config.get("text_config", streamer.config)
 
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    tok_blob = vxq.pack_tokenizer(tok)
+    tok_dir = streamer.ensure_tokenizer_files()
+    tok_blob = vxq.pack_tokenizer_blob(tok_dir)
 
-    rng = np.random.default_rng(args.seed)
-    signs_np = rng.choice([-1.0, 1.0], size=256).astype(np.float32)
+    signs_np = vxq.make_hadamard_signs(seed=args.seed)
     signs = torch.from_numpy(signs_np).to(dev)
-    h256 = vxq.make_hadamard(256, dev)
-    cb4 = vxq.build_cb4(dev)
-    cb8 = vxq.build_cb8(dev)
+    h256 = vxq.hadamard_matrix_256(dev)
+    h128 = vxq.hadamard_matrix_128(dev)
+
+    print("[ds41] Training Gaussian RHT-256 cb4 & cb8 codebooks...", flush=True)
+    cb4 = vxq.train_gaussian_4d_codebook(dev, seed=20261207)
+    cb8 = vxq.train_gaussian_8d_sym_codebook(dev, seed=20261207)
+    h8_signs = vxq.hadamard_sym16(dev)
+    all_cb8 = (cb8.unsqueeze(1) * h8_signs.unsqueeze(0)).reshape(4096, 8)
+    all_cb8_n2 = all_cb8.pow(2).sum(dim=-1)
+    cb4_n2 = cb4.pow(2).sum(dim=-1)
+    cb4_t = cb4.t().contiguous()
 
     num_layers = min(args.max_layers, int(tc["num_hidden_layers"]))
     num_experts = int(tc["n_routed_experts"])
+    rope_theta = float(tc.get("rope_parameters", {}).get("rope_theta", tc.get("rope_theta", 10000.0)))
+    eos_raw = streamer.config.get("eos_token_id", tc.get("eos_token_id", 1))
+    eos_id = int(eos_raw[0] if isinstance(eos_raw, list) else eos_raw)
+    bos_id = int(streamer.config.get("bos_token_id", tc.get("bos_token_id", 0)) or 0)
+
+    cfg_dict = {
+        "vocab_size": int(tc["vocab_size"]),
+        "hidden_size": int(tc["hidden_size"]),
+        "intermediate_size": int(tc["moe_intermediate_size"]),
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": int(tc["num_attention_heads"]),
+        "num_key_value_heads": int(tc.get("num_key_value_heads", tc["num_attention_heads"])),
+        "head_dim": int(tc.get("head_dim", int(tc["hidden_size"]) // int(tc["num_attention_heads"]))),
+        "max_position_embeddings": int(tc.get("max_position_embeddings", 262144)),
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_id,
+        "rms_norm_eps": float(tc.get("rms_norm_eps", 1e-6)),
+        "rope_theta": rope_theta,
+        "has_qkv_bias": 0,
+        "tie_word_embeddings": 0,
+    }
 
     writer = vxq.VXQWriter(
         out_path,
-        vocab_size=int(tc["vocab_size"]),
-        hidden_size=int(tc["hidden_size"]),
-        intermediate_size=int(tc["moe_intermediate_size"]),
-        num_layers=num_layers,
-        num_heads=int(tc["num_attention_heads"]),
-        num_kv_heads=int(tc["num_key_value_heads"]),
-        head_dim=int(tc["head_dim"]),
-        max_pos=int(tc["max_position_embeddings"]),
-        bos_id=int(streamer.config.get("bos_token_id", 0)),
-        eos_id=int(streamer.config.get("eos_token_id", 1)),
-        rms_eps=float(tc["rms_norm_eps"]),
-        rope_theta=float(tc["rope_theta"]),
-        cb4=cb4.cpu().numpy(),
-        cb8=cb8.cpu().numpy(),
-        signs=signs_np,
-        tok_blob=tok_blob,
+        cfg_dict,
+        cb4.cpu().numpy().astype(np.float16),
+        cb8.cpu().numpy().astype(np.float16),
+        signs_np,
+        tok_blob,
     )
 
     def load_dense_f32(base_name: str) -> torch.Tensor:
@@ -295,10 +321,14 @@ def main():
 
     def write_lin(out_name: str, W_f32: torch.Tensor, mode: int, rotate: bool = True) -> float:
         M, K = W_f32.shape
+        if K % 128 != 0:
+            arr = np.ascontiguousarray(W_f32.to(torch.float16).cpu().numpy(), dtype=np.float16)
+            writer.add_tensor(out_name, vxq.TYPE_FP16, M, K, arr.tobytes())
+            return 60.0
         if mode == TYPE_BF16:
-            buf, snr = pack_bf16_matrix(W_f32, signs, h256, rotate=rotate)
+            buf, snr = pack_bf16_matrix(W_f32, signs, h256, rotate=rotate, h128=h128)
         elif mode == TYPE_Q8:
-            buf, snr = quantize_q8_rotated(W_f32, signs, h256)
+            buf, snr = quantize_q8_rotated(W_f32, signs, h256, h128=h128)
         else:
             buf, snr = vxq.compress_matrix(W_f32, mode, cb4, cb8, signs, h256)
         writer.add_tensor(out_name, mode, M, K, buf)
@@ -311,103 +341,164 @@ def main():
 
     def write_f16(out_name: str, src_name: str):
         t = streamer.get_tensor(src_name, dev).to(torch.float16).cpu().numpy()
+        rows = t.shape[0] if t.ndim >= 2 else 1
         arr = np.ascontiguousarray(t, dtype=np.float16)
-        rows = arr.shape[0] if arr.ndim >= 2 else 1
         writer.add_tensor(out_name, vxq.TYPE_FP16, rows, arr.size // rows, arr.tobytes())
 
     # 1. Embed & Head
     t0 = time.time()
-    emb_snr = write_lin("embed_tokens", load_dense_f32("embed"), spec["embed"], rotate=(spec["embed"] != TYPE_BF16))
-    lm_snr = write_lin("lm_head", load_dense_f32("head"), spec["lm_head"])
-    print(f"[ds41] embed={emb_snr:.2f}dB | lm_head={lm_snr:.2f}dB ({time.time()-t0:.1f}s)", flush=True)
+    emb_w = load_dense_f32("embed")
+    emb_snr = write_lin("embed_tokens", emb_w, spec["embed"], rotate=(spec["embed"] != TYPE_BF16))
+    del emb_w
+    head_w = load_dense_f32("head")
+    head_snr = write_lin("lm_head", head_w, spec["lm_head"])
+    del head_w
+    if streamer.has_tensor("norm.weight"):
+        write_f32("final_norm", "norm.weight")
+    print(f"[ds41] embed({emb_snr:.2f}dB) + lm_head({head_snr:.2f}dB) in {time.time()-t0:.1f}s", flush=True)
 
-    # 2. Layer-by-layer streaming compression
+    # 2. Layer-by-layer streaming compression with batched GPU MoE packing
     dm = spec["dense"]
     for li in range(num_layers):
         lt0 = time.time()
         lp = f"layers.{li}"
-        # Norms, router, mHC
-        write_f32(f"L{li}.attn_norm", f"{lp}.attn_norm.weight")
-        write_f32(f"L{li}.ffn_norm", f"{lp}.ffn_norm.weight")
-        write_f32(f"L{li}.attn.sink", f"{lp}.attn.attn_sink")
-        write_f32(f"L{li}.attn.q_norm", f"{lp}.attn.q_norm.weight")
-        write_f32(f"L{li}.attn.kv_norm", f"{lp}.attn.kv_norm.weight")
+        for nm, src in [
+            (f"L{li}.attn_norm", f"{lp}.attn_norm.weight"),
+            (f"L{li}.ffn_norm", f"{lp}.ffn_norm.weight"),
+            (f"L{li}.attn.sink", f"{lp}.attn.attn_sink"),
+            (f"L{li}.attn.q_norm", f"{lp}.attn.q_norm.weight"),
+            (f"L{li}.attn.kv_norm", f"{lp}.attn.kv_norm.weight"),
+        ]:
+            if streamer.has_tensor(src):
+                write_f32(nm, src)
         for hc_tag in ("hc_attn_base", "hc_attn_fn", "hc_attn_scale", "hc_ffn_base", "hc_ffn_fn", "hc_ffn_scale"):
-            write_f32(f"L{li}.{hc_tag}", f"{lp}.{hc_tag}")
+            if streamer.has_tensor(f"{lp}.{hc_tag}"):
+                write_f32(f"L{li}.{hc_tag}", f"{lp}.{hc_tag}")
 
-        # CSA2 Attention projections (MXFP8 -> Q8/BF16)
         for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
-            write_lin(f"L{li}.attn.{p}", load_dense_f32(f"{lp}.attn.{p}"), dm)
+            if streamer.has_tensor(f"{lp}.attn.{p}.weight"):
+                w_lin = load_dense_f32(f"{lp}.attn.{p}")
+                write_lin(f"L{li}.attn.{p}", w_lin, dm)
+                del w_lin
         for opt in ("compressor.norm.weight", "compressor.wgate.weight", "compressor.wkv.weight",
                     "indexer.k_norm.weight", "indexer.weights_proj.weight", "indexer.wk.weight"):
             if streamer.has_tensor(f"{lp}.attn.{opt}"):
                 write_f16(f"L{li}.attn.{opt}", f"{lp}.attn.{opt}")
         if streamer.has_tensor(f"{lp}.attn.indexer.wq_b.weight"):
-            write_lin(f"L{li}.attn.indexer.wq_b", load_dense_f32(f"{lp}.attn.indexer.wq_b"), dm)
+            w_ix = load_dense_f32(f"{lp}.attn.indexer.wq_b")
+            write_lin(f"L{li}.attn.indexer.wq_b", w_ix, dm)
+            del w_ix
 
-        # Router + Shared Expert
         gate_w = streamer.get_tensor(f"{lp}.ffn.gate.weight", dev).float()
-        gate_norms = gate_w.norm(dim=-1).cpu().numpy()  # [384] routing salience proxy
+        gate_norms = gate_w.norm(dim=-1).cpu().numpy()
+        del gate_w
         write_f16(f"L{li}.moe.gate", f"{lp}.ffn.gate.weight")
-        write_f32(f"L{li}.moe.gate_bias", f"{lp}.ffn.gate.bias")
+        if streamer.has_tensor(f"{lp}.ffn.gate.bias"):
+            write_f32(f"L{li}.moe.gate_bias", f"{lp}.ffn.gate.bias")
         if streamer.has_tensor(f"{lp}.ffn.gate.bias_vl"):
             write_f32(f"L{li}.moe.gate_bias_vl", f"{lp}.ffn.gate.bias_vl")
 
         if streamer.has_tensor(f"{lp}.ffn.shared_experts.w1.weight"):
             for sp in ("w1", "w2", "w3"):
-                write_lin(f"L{li}.moe.sh_{sp}", load_dense_f32(f"{lp}.ffn.shared_experts.{sp}"), dm)
+                w_sp = load_dense_f32(f"{lp}.ffn.shared_experts.{sp}")
+                write_lin(f"L{li}.moe.sh_{sp}", w_sp, dm)
+                del w_sp
 
-        # Routed Experts (384 experts, MXFP4 -> TYPE_MOE_MIXED with GEMQ salience)
         gu_plan = assign_layer_plan(gate_norms, spec["gu"])
         dn_plan = assign_layer_plan(gate_norms, spec["dn"])
 
-        header_size = num_experts * 16
-        gu_metas, gu_chunks, gu_off = [], [], header_size
-        dn_metas, dn_chunks, dn_off = [], [], header_size
+        # Batched GPU compression (16 experts per batch keeps VRAM <= ~4 GiB)
+        gu_slices: list[bytes | None] = [None] * num_experts
+        gu_qtypes = [0] * num_experts
+        dn_slices: list[bytes | None] = [None] * num_experts
+        dn_qtypes = [0] * num_experts
+        gu_snrs, dn_snrs = [], []
 
-        for e in range(num_experts):
-            ep = f"{lp}.ffn.experts.{e}"
-            w1 = dequant_mxfp4(streamer.get_tensor(f"{ep}.w1.weight", dev), streamer.get_tensor(f"{ep}.w1.scale", dev), lut)
-            w3 = dequant_mxfp4(streamer.get_tensor(f"{ep}.w3.weight", dev), streamer.get_tensor(f"{ep}.w3.scale", dev), lut)
-            w_gu = torch.cat([w1, w3], dim=0)  # [4608, 5120]
-            del w1, w3
-            qt_gu = int(gu_plan[e])
-            raw_gu, _ = vxq.compress_matrix(w_gu, qt_gu, cb4, cb8, signs, h256)
-            buf_gu = convert_vq_payload_to_u8(raw_gu, w_gu.shape[0], w_gu.shape[1], qt_gu)
-            pad = (-len(buf_gu)) & 15
-            if pad:
-                buf_gu += b"\x00" * pad
-            gu_metas.append(struct.pack("<QII", gu_off, qt_gu | 64, 0))
-            gu_chunks.append(buf_gu)
-            gu_off += len(buf_gu)
-            del w_gu
+        for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
+            gu_ids = np.where(gu_plan == qt_base)[0]
+            for c0 in range(0, len(gu_ids), 16):
+                sub_ids = gu_ids[c0 : c0 + 16]
+                batch = []
+                for eid in sub_ids:
+                    ep = f"{lp}.ffn.experts.{int(eid)}"
+                    w1 = dequant_mxfp4(streamer.get_tensor(f"{ep}.w1.weight", dev), streamer.get_tensor(f"{ep}.w1.scale", dev), lut)
+                    w3 = dequant_mxfp4(streamer.get_tensor(f"{ep}.w3.weight", dev), streamer.get_tensor(f"{ep}.w3.scale", dev), lut)
+                    batch.append(torch.cat([w1, w3], dim=0))
+                    del w1, w3
+                w_b = torch.stack(batch, dim=0)
+                del batch
+                sub_sl, qt_st, snr = compress_experts_batched(
+                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256
+                )
+                del w_b
+                gu_snrs.append(snr)
+                for k_i, eid in enumerate(sub_ids):
+                    gu_slices[int(eid)] = sub_sl[k_i]
+                    gu_qtypes[int(eid)] = qt_st
 
-            w2 = dequant_mxfp4(streamer.get_tensor(f"{ep}.w2.weight", dev), streamer.get_tensor(f"{ep}.w2.scale", dev), lut)  # [5120, 2304]
-            qt_dn = int(dn_plan[e])
-            raw_dn, _ = vxq.compress_matrix(w2, qt_dn, cb4, cb8, signs, h256)
-            buf_dn = convert_vq_payload_to_u8(raw_dn, w2.shape[0], w2.shape[1], qt_dn)
-            pad = (-len(buf_dn)) & 15
-            if pad:
-                buf_dn += b"\x00" * pad
-            dn_metas.append(struct.pack("<QII", dn_off, qt_dn | 64, 0))
-            dn_chunks.append(buf_dn)
-            dn_off += len(buf_dn)
-            del w2
+            dn_ids = np.where(dn_plan == qt_base)[0]
+            for c0 in range(0, len(dn_ids), 16):
+                sub_ids = dn_ids[c0 : c0 + 16]
+                batch = []
+                for eid in sub_ids:
+                    ep = f"{lp}.ffn.experts.{int(eid)}"
+                    batch.append(dequant_mxfp4(streamer.get_tensor(f"{ep}.w2.weight", dev), streamer.get_tensor(f"{ep}.w2.scale", dev), lut))
+                w_b = torch.stack(batch, dim=0)
+                del batch
+                sub_sl, qt_st, snr = compress_experts_batched(
+                    w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256
+                )
+                del w_b
+                dn_snrs.append(snr)
+                for k_i, eid in enumerate(sub_ids):
+                    dn_slices[int(eid)] = sub_sl[k_i]
+                    dn_qtypes[int(eid)] = qt_st
 
-        writer.add_tensor(f"L{li}.moe.gu", 20, num_experts * 4608, 5120, b"".join(gu_metas) + b"".join(gu_chunks))
-        writer.add_tensor(f"L{li}.moe.dn", 20, num_experts * 5120, 2304, b"".join(dn_metas) + b"".join(dn_chunks))
-        del gu_chunks, dn_chunks
+        def pack_mixed_blob(slices: list[bytes | None], qtypes: list[int]) -> bytes:
+            buf = bytearray(num_experts * 16)
+            for e in range(num_experts):
+                pad = (64 - (len(buf) % 64)) % 64
+                if pad:
+                    buf.extend(b"\x00" * pad)
+                off = len(buf)
+                struct.pack_into("<QII", buf, e * 16, off, qtypes[e], 0)
+                buf.extend(slices[e])
+            return bytes(buf)
 
-        # Release shards no longer needed by remaining layers!
-        keep = tuple(f"layers.{j}." for j in range(li + 1, num_layers)) + ("head.",)
+        gu_blob = pack_mixed_blob(gu_slices, gu_qtypes)
+        dn_blob = pack_mixed_blob(dn_slices, dn_qtypes)
+        del gu_slices, dn_slices
+        writer.add_tensor(f"L{li}.moe.gu", vxq.TYPE_MOE_MIXED, num_experts * 4608, 5120, gu_blob)
+        writer.add_tensor(f"L{li}.moe.dn", vxq.TYPE_MOE_MIXED, num_experts * 5120, 2304, dn_blob)
+        gu_gb, dn_gb = len(gu_blob) / 1e9, len(dn_blob) / 1e9
+        del gu_blob, dn_blob
+        torch.cuda.empty_cache()
+
+        keep = tuple(f"layers.{j}." for j in range(li + 1, num_layers)) + ("head.", "norm.")
         streamer.release_shards_not_needed(keep)
-        print(f"[ds41] Layer {li+1}/{num_layers} compressed in {time.time()-lt0:.1f}s (gu={gu_off/1e9:.2f}GB dn={dn_off/1e9:.2f}GB)", flush=True)
+        print(
+            f"[ds41] Layer {li+1}/{num_layers} ({time.time()-lt0:.1f}s) | gu={gu_gb:.2f}GB ({np.mean(gu_snrs):.1f}dB) | dn={dn_gb:.2f}GB ({np.mean(dn_snrs):.1f}dB)",
+            flush=True,
+        )
 
-    writer.finalize()
-    print(f"[ds41] Finished {out_path} -> {os.path.getsize(out_path)/(1024**3):.2f} GiB total", flush=True)
+    writer.finish()
+    sz_gib = out_path.stat().st_size / (1024 ** 3)
+    print(f"[ds41] Finished {out_path} -> {sz_gib:.2f} GiB total", flush=True)
+
+    if args.hf_repo:
+        from huggingface_hub import HfApi
+        print(f"[ds41] Uploading {out_path.name} -> {args.hf_repo}...", flush=True)
+        HfApi().upload_file(
+            path_or_fileobj=str(out_path),
+            path_in_repo=out_path.name,
+            repo_id=args.hf_repo,
+            repo_type="model",
+            commit_message=f"Add VortexQ v8 DeepSeek-V4.1-Flash-1214 {args.profile} ({sz_gib:.2f} GiB)",
+        )
+        print(f"[ds41] Uploaded {out_path.name} to {args.hf_repo}", flush=True)
 
     if args.pack_engram:
-        pack_engram_int4(streamer, os.path.join(args.out_dir, "DeepSeek-V4.1-Flash-1214-engram.int4"), dev)
+        pack_engram_int4(streamer, out_dir / "DeepSeek-V4.1-Flash-1214-engram.int4", dev)
 
 
 if __name__ == "__main__":
