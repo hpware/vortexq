@@ -549,8 +549,8 @@ def main():
         s4.append((wg / sc).reshape(-1, 4)[torch.randint(0, wg.numel() // 4, (163_840,), generator=rng, device=dev)])
         s8.append((wg / sc).reshape(-1, 8)[torch.randint(0, wg.numel() // 8, (163_840,), generator=rng, device=dev)])
         del dn, wr, wg, sc
-    cb4 = vxq.train_gaussian_4d_codebook(dev, seed=20261207, samples=torch.cat(s4, dim=0))
-    cb8 = vxq.train_gaussian_8d_sym_codebook(dev, seed=20261207, samples=torch.cat(s8, dim=0))
+    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev))
+    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev))
     del s4, s8
     torch.cuda.empty_cache()
 

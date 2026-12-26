@@ -298,8 +298,8 @@ def main():
     h128 = vxq.hadamard_matrix_128(dev)
 
     print("[ds41] Training Gaussian RHT-256 cb4 & cb8 codebooks...", flush=True)
-    cb4 = vxq.train_gaussian_4d_codebook(dev, seed=20261207)
-    cb8 = vxq.train_gaussian_8d_sym_codebook(dev, seed=20261207)
+    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev))
+    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev))
     h8_signs = vxq.hadamard_sym16(dev)
     all_cb8 = (cb8.unsqueeze(1) * h8_signs.unsqueeze(0)).reshape(4096, 8)
     all_cb8_n2 = all_cb8.pow(2).sum(dim=-1)
