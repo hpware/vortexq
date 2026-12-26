@@ -125,6 +125,7 @@ class ShardStreamer:
         self.config = self._load_json("config.json")
         self.weight_map: dict[str, str] = self.index["weight_map"]
         self._open_handles: dict[str, object] = {}
+        self._headers: dict[str, tuple[int, dict]] = {}
         self._downloaded: set[str] = set()
 
     def _load_json(self, fname: str) -> dict:
@@ -159,12 +160,32 @@ class ShardStreamer:
             self._downloaded.add(shard_name)
         return p
 
+    def _get_raw_tensor_u8(self, shard_path: str, name: str, device: torch.device) -> torch.Tensor:
+        """Fallback raw byte reader for safetensors dtypes like F8_E8M0 on older safetensors/torch."""
+        if shard_path not in self._headers:
+            with open(shard_path, "rb") as f:
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen))
+            self._headers[shard_path] = (8 + hlen, hdr)
+        data_off, hdr = self._headers[shard_path]
+        info = hdr[name]
+        s0, s1 = info["data_offsets"]
+        with open(shard_path, "rb") as f:
+            f.seek(data_off + s0)
+            raw = f.read(s1 - s0)
+        arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(info["shape"])
+        return torch.from_numpy(arr).to(device)
+
     def get_tensor(self, name: str, device: torch.device) -> torch.Tensor:
         from safetensors import safe_open
         shard = self.weight_map[name]
+        spath = self._shard_path(shard)
         if shard not in self._open_handles:
-            self._open_handles[shard] = safe_open(self._shard_path(shard), framework="pt", device="cpu")
-        return self._open_handles[shard].get_tensor(name).to(device)
+            self._open_handles[shard] = safe_open(spath, framework="pt", device="cpu")
+        try:
+            return self._open_handles[shard].get_tensor(name).to(device)
+        except Exception:
+            return self._get_raw_tensor_u8(spath, name, device)
 
     def has_tensor(self, name: str) -> bool:
         return name in self.weight_map
@@ -178,8 +199,9 @@ class ShardStreamer:
         for sh in list(self._open_handles.keys()):
             if sh not in needed_shards:
                 del self._open_handles[sh]
+                p = os.path.join(self.cache_dir, sh)
+                self._headers.pop(p, None)
                 if self.stream_delete and sh in self._downloaded:
-                    p = os.path.join(self.cache_dir, sh)
                     if os.path.exists(p):
                         os.remove(p)
                         self._downloaded.discard(sh)
@@ -345,17 +367,13 @@ def main():
         arr = np.ascontiguousarray(t, dtype=np.float16)
         writer.add_tensor(out_name, vxq.TYPE_FP16, rows, arr.size // rows, arr.tobytes())
 
-    # 1. Embed & Head
+    # 1. Embed (in shard 2 -> release immediately after compressing!)
     t0 = time.time()
     emb_w = load_dense_f32("embed")
     emb_snr = write_lin("embed_tokens", emb_w, spec["embed"], rotate=(spec["embed"] != TYPE_BF16))
     del emb_w
-    head_w = load_dense_f32("head")
-    head_snr = write_lin("lm_head", head_w, spec["lm_head"])
-    del head_w
-    if streamer.has_tensor("norm.weight"):
-        write_f32("final_norm", "norm.weight")
-    print(f"[ds41] embed({emb_snr:.2f}dB) + lm_head({head_snr:.2f}dB) in {time.time()-t0:.1f}s", flush=True)
+    streamer.release_shards_not_needed(tuple(f"layers.{j}." for j in range(num_layers)))
+    print(f"[ds41] embed({emb_snr:.2f}dB) in {time.time()-t0:.1f}s", flush=True)
 
     # 2. Layer-by-layer streaming compression with batched GPU MoE packing
     dm = spec["dense"]
@@ -481,14 +499,26 @@ def main():
             flush=True,
         )
 
+    # 3. Final norm & lm_head (in shard 43 -> downloaded only at the very end!)
+    th0 = time.time()
+    if streamer.has_tensor("norm.weight"):
+        write_f32("final_norm", "norm.weight")
+    head_w = load_dense_f32("head")
+    head_snr = write_lin("lm_head", head_w, spec["lm_head"])
+    del head_w
+    streamer.release_shards_not_needed(())
+    print(f"[ds41] lm_head({head_snr:.2f}dB) in {time.time()-th0:.1f}s", flush=True)
+
     writer.finish()
     sz_gib = out_path.stat().st_size / (1024 ** 3)
     print(f"[ds41] Finished {out_path} -> {sz_gib:.2f} GiB total", flush=True)
 
     if args.hf_repo:
         from huggingface_hub import HfApi
+        api = HfApi()
+        api.create_repo(args.hf_repo, repo_type="model", exist_ok=True)
         print(f"[ds41] Uploading {out_path.name} -> {args.hf_repo}...", flush=True)
-        HfApi().upload_file(
+        api.upload_file(
             path_or_fileobj=str(out_path),
             path_in_repo=out_path.name,
             repo_id=args.hf_repo,
