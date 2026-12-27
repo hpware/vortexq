@@ -19,7 +19,14 @@
 #include <atomic>
 #include <chrono>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
+static inline void vq_cpu_pause() { _mm_pause(); }
+#elif defined(__aarch64__) || defined(__arm__)
+static inline void vq_cpu_pause() { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+static inline void vq_cpu_pause() { std::this_thread::yield(); }
+#endif
 #include <sys/mman.h>
 #include <cuda.h>
 
@@ -757,7 +764,7 @@ struct VQ6Offload {
                     idle = std::chrono::steady_clock::now();
                     continue;
                 }
-                if (std::chrono::steady_clock::now() - idle < std::chrono::milliseconds(50)) _mm_pause();
+                if (std::chrono::steady_clock::now() - idle < std::chrono::milliseconds(50)) vq_cpu_pause();
                 else usleep(50);
             }
         });
