@@ -3,6 +3,9 @@
 // VortexQ Native CUDA Vision Encoder for Qwen4-35B-A3B (VXV1 INT8 format, ~430 MiB VRAM)
 // Zero external dependencies (uses single-header stb_image.h for JPEG/PNG/BMP decoding).
 
+#if defined(__CUDACC__) && (defined(__aarch64__) || defined(__arm__))
+#define STBI_NO_SIMD
+#endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
