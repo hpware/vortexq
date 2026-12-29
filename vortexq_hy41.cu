@@ -1305,6 +1305,8 @@ __global__ void add_vec_kernel(const half* __restrict__ a, const half* __restric
     if (i < n) out[i] = __float2half(__half2float(a[i]) + __half2float(b[i]));
 }
 
+#include "vortexq_hy41_dfly.cuh"
+
 // ============================================================================
 // GPU Tensor Wrappers & Multi-Shard VXQ2 Model Loader
 // ============================================================================
@@ -1317,6 +1319,26 @@ struct Q8Mat {
 struct FP16Mat {
     int M = 0, K = 0;
     const half* w = nullptr;
+};
+
+struct DFlyLayerWeights {
+    const float *attn_norm = nullptr, *ffn_norm = nullptr;
+    const float *q_a_norm = nullptr, *kv_a_norm = nullptr;
+    const float *attn_post_norm = nullptr, *attn_sinks = nullptr;
+    Q8Mat wq_a, wq_b, wkv_a, wkv_b, wo, linear_gate_q8;
+    FP16Mat linear_gate;
+    Q8Mat mlp_gate, mlp_up, mlp_down;
+};
+
+struct DFlyWeights {
+    bool has_dfly = false;
+    DFlyLayerWeights layers[DFLY_LAYERS];
+    const float *final_norm = nullptr;
+    const float *enorm = nullptr, *hnorm = nullptr;
+    const float *fuse_g0 = nullptr, *fuse_g1 = nullptr, *fuse_g2 = nullptr;
+    Q8Mat eh_proj;
+    const float *lc_hnorm = nullptr, *lc_enorm = nullptr, *lc_slot_scale = nullptr;
+    Q8Mat lc_gate, lc_up, lc_down, lc_out_q8;
 };
 
 struct LayerWeights {
@@ -1379,6 +1401,7 @@ struct Hy41Model {
     Q8Mat lm_head;
 
     LayerWeights layers[HY_LAYERS];
+    DFlyWeights dfly;
     std::vector<void*> gpu_arenas;
     size_t total_gpu_bytes = 0;
 
@@ -1389,8 +1412,36 @@ struct Hy41Model {
         if (d_signs) cudaFree(d_signs);
     }
 
-    static bool is_kept_tensor(const std::string& name) {
-        if (name.rfind("dfly_layers.", 0) == 0 || name.find(".engram_layer.") != std::string::npos ||
+    static bool is_dfly_kept_tensor(const std::string& name) {
+        if (name.rfind("dfly_layers.", 0) != 0) return false;
+        std::string tail = name.substr(12);
+        if (tail == "final_norm.weight" ||
+            tail == "mtp_fusion.enorm.weight" || tail == "mtp_fusion.hnorm.weight" ||
+            tail == "mtp_fusion.eh_proj.weight" || tail == "mtp_fusion.gate" ||
+            tail == "mtp_fusion.gate1" || tail == "mtp_fusion.gate2" ||
+            tail == "logit_correction.hidden_norm.weight" || tail == "logit_correction.embed_norm.weight" ||
+            tail == "logit_correction.gate_proj.weight" || tail == "logit_correction.up_proj.weight" ||
+            tail == "logit_correction.down_proj.weight" || tail == "logit_correction.out_proj.weight" ||
+            tail == "logit_correction.slot_scale") {
+            return true;
+        }
+        size_t dot = tail.find('.');
+        if (dot == std::string::npos || tail[0] < '0' || tail[0] > '9') return false;
+        int di = std::atoi(tail.c_str());
+        if (di < 0 || di >= DFLY_LAYERS) return false;
+        std::string sub = tail.substr(dot + 1);
+        return sub == "input_layernorm.weight" || sub == "post_attention_layernorm.weight" ||
+               sub == "self_attn.q_a_layernorm.weight" || sub == "self_attn.kv_a_layernorm.weight" ||
+               sub == "self_attn.post_proj_norm.weight" || sub == "self_attn.learnable_sink_param" ||
+               sub == "self_attn.q_a_proj.weight" || sub == "self_attn.q_b_proj.weight" ||
+               sub == "self_attn.kv_a_proj_with_mqa.weight" || sub == "self_attn.kv_b_proj.weight" ||
+               sub == "self_attn.o_proj.weight" || sub == "self_attn.linear_gate.weight" ||
+               sub == "mlp.gate_proj.weight" || sub == "mlp.up_proj.weight" || sub == "mlp.down_proj.weight";
+    }
+
+    static bool is_kept_tensor(const std::string& name, bool load_dfly) {
+        if (name.rfind("dfly_layers.", 0) == 0) return load_dfly && is_dfly_kept_tensor(name);
+        if (name.find(".engram_layer.") != std::string::npos ||
             name.find(".compressed_indexer.") != std::string::npos) {
             return false;
         }
@@ -1428,6 +1479,11 @@ struct Hy41Model {
                m.name.size() > 28 && m.name.compare(m.name.size() - 28, 28, "self_attn.linear_gate.weight") == 0;
     }
 
+    static bool is_quantized_lc_out(const TensorMeta& m) {
+        return m.qtype == TYPE_FP16 && m.cols == DFLY_LC_RANK &&
+               m.name == "dfly_layers.logit_correction.out_proj.weight";
+    }
+
     static size_t q8_nbytes(int rows, int cols) {
         return (size_t)rows * (cols / GROUP_SIZE) * sizeof(half) + (size_t)rows * cols;
     }
@@ -1463,7 +1519,7 @@ struct Hy41Model {
         return shards.empty() ? std::vector<std::string>{input_path} : shards;
     }
 
-    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true) {
+    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true, bool load_dfly = true) {
         use_q8_gate = q8_gate;
         auto t0 = std::chrono::steady_clock::now();
         for (int li = 0; li < HY_LAYERS; ++li) {
@@ -1484,10 +1540,10 @@ struct Hy41Model {
         CUDA_CHECK(cudaEventCreateWithFlags(&stage_ev[1], cudaEventDisableTiming));
         int cur_stage = 0;
 
-        // Reusable GPU scratch for on-the-fly FP16 -> Q8 RHT-256 conversion of linear_gate (max 16384 * 3072 * 2 = 96 MiB)
+        // Reusable GPU scratch for on-the-fly FP16 -> Q8 conversion (max 16384 * 3072 * 2 = 96 MiB)
         half* d_gate_tmp = nullptr;
         size_t d_gate_tmp_bytes = 0;
-        if (use_q8_gate) {
+        if (use_q8_gate || load_dfly) {
             d_gate_tmp_bytes = (size_t)HY_NH_MAX * HY_V_DIM * HY_H * sizeof(half);
             CUDA_CHECK(cudaMalloc(&d_gate_tmp, d_gate_tmp_bytes));
         }
@@ -1523,7 +1579,6 @@ struct Hy41Model {
 
             if (si == 0) {
                 hdr = h;
-                // Read codebooks + signs + tokenizer blob
                 std::vector<uint8_t> cb_buf(2048 + 1024 + 4096);
                 pread_all(fd, cb_buf.data(), cb_buf.size(), (off_t)hdr.codebook_offset);
                 const uint16_t* cb4_raw = (const uint16_t*)(cb_buf.data());
@@ -1565,7 +1620,6 @@ struct Hy41Model {
                 CUDA_CHECK(cudaMalloc(&d_signs, 256 * sizeof(float)));
                 CUDA_CHECK(cudaMemcpy(d_signs, signs_raw, 256 * sizeof(float), cudaMemcpyHostToDevice));
 
-                // Read tokenizer blob (bounded by first tensor offset or dir_offset)
                 uint64_t dlen0 = 0;
                 pread_all(fd, &dlen0, 8, (off_t)h.dir_offset);
                 std::string djson0((size_t)dlen0, '\0');
@@ -1584,14 +1638,14 @@ struct Hy41Model {
             pread_all(fd, djson.data(), (size_t)dlen, (off_t)(h.dir_offset + 8));
             auto entries = parse_dir_json(djson);
 
-            // Compute exact arena size for all kept tensors in this shard (256-byte aligned)
             std::vector<const TensorMeta*> kept;
             kept.reserve(entries.size());
             size_t arena_bytes = 0;
             for (const auto& m : entries) {
-                if (!is_kept_tensor(m.name)) continue;
+                if (!is_kept_tensor(m.name, load_dfly)) continue;
                 kept.push_back(&m);
-                size_t sz = is_quantized_gate(m, use_q8_gate) ? q8_nbytes(m.rows, m.cols) : (size_t)m.nbytes;
+                size_t sz = (is_quantized_gate(m, use_q8_gate) || is_quantized_lc_out(m))
+                          ? q8_nbytes(m.rows, m.cols) : (size_t)m.nbytes;
                 arena_bytes += (sz + 255ULL) & ~255ULL;
             }
             std::sort(kept.begin(), kept.end(), [](const TensorMeta* a, const TensorMeta* b) { return a->offset < b->offset; });
@@ -1646,6 +1700,16 @@ struct Hy41Model {
                 fp16_to_q8_rht256_kernel<<<dim3(m.cols / 256, m.rows), 32, 0, load_stream>>>(
                     m.rows, m.cols, d_gate_tmp, d_signs, (half*)dst.s0, (int2*)dst.q);
             };
+            auto bind_lc_out_q8 = [&](Q8Mat& dst, const TensorMeta& m) {
+                size_t qsz = q8_nbytes(m.rows, m.cols);
+                uint8_t* gp = alloc_in_arena(qsz);
+                stream_file_to_gpu(fd, (off_t)m.offset, (size_t)m.nbytes, d_gate_tmp);
+                dst.M = m.rows; dst.K = m.cols;
+                dst.s0 = (const half*)gp;
+                dst.q  = (const int4*)(gp + (size_t)m.rows * sizeof(half));
+                fp16_to_q8_unrot128_kernel<<<(m.rows + 15) / 16, 256, 0, load_stream>>>(
+                    m.rows, d_gate_tmp, (half*)dst.s0, (int2*)dst.q);
+            };
             auto bind_f32 = [&](const TensorMeta& m) -> const float* {
                 if (m.qtype != TYPE_FP32) {
                     fprintf(stderr, "Expected TYPE_FP32 for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
@@ -1682,6 +1746,46 @@ struct Hy41Model {
                     hc_head_fn = bind_f32(m);
                 } else if (m.name == "hc_head.hc_head_scale") {
                     hc_head_scale = bind_f32(m);
+                } else if (m.name.rfind("dfly_layers.", 0) == 0) {
+                    std::string tail = m.name.substr(12);
+                    if (tail == "final_norm.weight") dfly.final_norm = bind_f32(m);
+                    else if (tail == "mtp_fusion.enorm.weight") dfly.enorm = bind_f32(m);
+                    else if (tail == "mtp_fusion.hnorm.weight") dfly.hnorm = bind_f32(m);
+                    else if (tail == "mtp_fusion.eh_proj.weight") bind_q8(dfly.eh_proj, m);
+                    else if (tail == "mtp_fusion.gate") dfly.fuse_g0 = bind_f32(m);
+                    else if (tail == "mtp_fusion.gate1") dfly.fuse_g1 = bind_f32(m);
+                    else if (tail == "mtp_fusion.gate2") dfly.fuse_g2 = bind_f32(m);
+                    else if (tail == "logit_correction.hidden_norm.weight") dfly.lc_hnorm = bind_f32(m);
+                    else if (tail == "logit_correction.embed_norm.weight") dfly.lc_enorm = bind_f32(m);
+                    else if (tail == "logit_correction.gate_proj.weight") bind_q8(dfly.lc_gate, m);
+                    else if (tail == "logit_correction.up_proj.weight") bind_q8(dfly.lc_up, m);
+                    else if (tail == "logit_correction.down_proj.weight") bind_q8(dfly.lc_down, m);
+                    else if (tail == "logit_correction.out_proj.weight") bind_lc_out_q8(dfly.lc_out_q8, m);
+                    else if (tail == "logit_correction.slot_scale") dfly.lc_slot_scale = bind_f32(m);
+                    else {
+                        size_t dot = tail.find('.');
+                        int di = std::atoi(tail.c_str());
+                        std::string sub = tail.substr(dot + 1);
+                        DFlyLayerWeights& DL = dfly.layers[di];
+                        if (sub == "input_layernorm.weight") DL.attn_norm = bind_f32(m);
+                        else if (sub == "post_attention_layernorm.weight") DL.ffn_norm = bind_f32(m);
+                        else if (sub == "self_attn.q_a_layernorm.weight") DL.q_a_norm = bind_f32(m);
+                        else if (sub == "self_attn.kv_a_layernorm.weight") DL.kv_a_norm = bind_f32(m);
+                        else if (sub == "self_attn.post_proj_norm.weight") DL.attn_post_norm = bind_f32(m);
+                        else if (sub == "self_attn.learnable_sink_param") DL.attn_sinks = bind_f32(m);
+                        else if (sub == "self_attn.q_a_proj.weight") bind_q8(DL.wq_a, m);
+                        else if (sub == "self_attn.q_b_proj.weight") bind_q8(DL.wq_b, m);
+                        else if (sub == "self_attn.kv_a_proj_with_mqa.weight") bind_q8(DL.wkv_a, m);
+                        else if (sub == "self_attn.kv_b_proj.weight") bind_q8(DL.wkv_b, m);
+                        else if (sub == "self_attn.o_proj.weight") bind_q8(DL.wo, m);
+                        else if (sub == "self_attn.linear_gate.weight") {
+                            if (is_quantized_gate(m, use_q8_gate)) bind_gate_q8(DL.linear_gate_q8, m);
+                            else bind_f16(DL.linear_gate, m);
+                        }
+                        else if (sub == "mlp.gate_proj.weight") bind_q8(DL.mlp_gate, m);
+                        else if (sub == "mlp.up_proj.weight") bind_q8(DL.mlp_up, m);
+                        else if (sub == "mlp.down_proj.weight") bind_q8(DL.mlp_down, m);
+                    }
                 } else if (m.name[0] == 'L') {
                     size_t dot = m.name.find('.');
                     int li = std::atoi(m.name.c_str() + 1);
@@ -1742,10 +1846,26 @@ struct Hy41Model {
         cudaFreeHost(h_stage[1]);
 
         validate();
+        // Check if DFly2.1 drafter is completely loaded
+        if (load_dfly && dfly.final_norm && dfly.enorm && dfly.hnorm && dfly.eh_proj.q &&
+            dfly.fuse_g0 && dfly.fuse_g1 && dfly.fuse_g2 &&
+            dfly.lc_hnorm && dfly.lc_enorm && dfly.lc_gate.q && dfly.lc_up.q &&
+            dfly.lc_down.q && dfly.lc_out_q8.q) {
+            bool ok = true;
+            for (int di = 0; di < DFLY_LAYERS; ++di) {
+                const auto& DL = dfly.layers[di];
+                if (!DL.attn_norm || !DL.ffn_norm || !DL.q_a_norm || !DL.kv_a_norm ||
+                    !DL.attn_post_norm || !DL.attn_sinks || !DL.wq_a.q || !DL.wq_b.q ||
+                    !DL.wkv_a.q || !DL.wkv_b.q || !DL.wo.q ||
+                    (!DL.linear_gate_q8.q && !DL.linear_gate.w) ||
+                    !DL.mlp_gate.q || !DL.mlp_up.q || !DL.mlp_down.q) { ok = false; break; }
+            }
+            dfly.has_dfly = ok;
+        }
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[hy41] Model ready: %u vocab, %d layers, %.2f GiB GPU weights (%s linear_gate) loaded in %.1fs\n",
+        fprintf(stderr, "[hy41] Model ready: %u vocab, %d layers, %.2f GiB GPU weights (gate=%s, dfly2.1=%s) loaded in %.1fs\n",
                 hdr.vocab_size, HY_LAYERS, total_gpu_bytes / (1024.0 * 1024.0 * 1024.0),
-                use_q8_gate ? "Q8" : "FP16", dt);
+                use_q8_gate ? "Q8" : "FP16", dfly.has_dfly ? "ON" : "OFF", dt);
     }
 
     void validate() const {
@@ -1802,116 +1922,176 @@ struct Hy41Model {
 };
 
 // ============================================================================
-// Runtime Workspace & Forward Step
+// Runtime Workspace (Batched B<=8 + DFly2.1 Speculative Drafter) & Forward Pass
 // ============================================================================
 struct Hy41State {
     int max_ctx = 8192;
-    half* d_hc = nullptr;         // [4 * 3072]
-    half* d_cur = nullptr;        // [3072]
-    half* d_norm = nullptr;       // [3072]
-    float* d_post = nullptr;      // [4]
+    half* d_hc = nullptr;         // [8 * 4 * 3072]
+    half* d_cur = nullptr;        // [8 * 3072]
+    half* d_norm = nullptr;       // [8 * 3072]
+    float* d_post = nullptr;      // [8 * 4]
 
-    int2* d_x_i8 = nullptr;       // max(13824, 16384) / 8 int2s
-    float* d_x_sc = nullptr;      // max / 256 floats
+    int2* d_x_i8 = nullptr;       // [8 * max(13824, 16384) / 8]
+    float* d_x_sc = nullptr;      // [8 * max / 256]
 
-    // Attention scratch
-    half* d_qr = nullptr;         // [1024]
-    half* d_q = nullptr;          // [64 * 256] = 16384
-    half* d_kv_a = nullptr;       // [576]
-    half* d_q_abs = nullptr;      // [64 * 512] = 32768
-    half* d_o_lat = nullptr;      // [64 * 512] = 32768
-    half* d_attn_gate = nullptr;  // [64 * 256] = 16384
-    half* d_attn_out = nullptr;   // [64 * 256] = 16384
-    half* d_block_out = nullptr;  // [3072]
+    // Attention scratch (batched B<=8)
+    half* d_qr = nullptr;         // [8 * 1024]
+    half* d_q = nullptr;          // [8 * 64 * 256]
+    half* d_kv_a = nullptr;       // [8 * 576]
+    half* d_q_abs = nullptr;      // [8 * 64 * 512]
+    half* d_o_lat = nullptr;      // [8 * 64 * 512]
+    half* d_attn_gate = nullptr;  // [8 * 64 * 256]
+    half* d_attn_out = nullptr;   // [8 * 64 * 256]
+    half* d_block_out = nullptr;  // [8 * 3072]
 
-    // FFN / MoE scratch
-    half* d_dense_g = nullptr;    // [13824]
-    half* d_dense_u = nullptr;    // [13824]
-    float* d_router_logits = nullptr;  // [512]
-    int* d_topk_ids = nullptr;         // [16]
-    float* d_topk_w = nullptr;         // [16]
-    half* d_routed_in = nullptr;       // [1536]
-    half* d_moe_gu = nullptr;          // [16 * 3072]
-    int2* d_moe_mid_i8 = nullptr;      // [16 * 1536 / 8]
-    float* d_moe_mid_sc = nullptr;     // [16 * 6]
-    half* d_moe_dn = nullptr;          // [16 * 1536]
-    half* d_moe_lat = nullptr;         // [1536]
-    half* d_moe_out = nullptr;         // [3072]
-    half* d_sh_g = nullptr;            // [1536]
-    half* d_sh_u = nullptr;            // [1536]
-    half* d_sh_out = nullptr;          // [3072]
+    // FFN / MoE scratch (batched B<=8 + deduplicated expert table)
+    half* d_dense_g = nullptr;    // [8 * 13824]
+    half* d_dense_u = nullptr;    // [8 * 13824]
+    float* d_router_logits = nullptr;  // [8 * 512]
+    int* d_topk_ids = nullptr;         // [8 * 16]
+    float* d_topk_w = nullptr;         // [8 * 16]
+    int* d_uniq_exp = nullptr;         // [8 * 16]
+    int* d_uniq_cnt = nullptr;         // [8 * 16]
+    int* d_uniq_slots = nullptr;       // [8 * 16 * 8]
+    int* d_n_uniq = nullptr;           // [1]
+    half* d_routed_in = nullptr;       // [8 * 1536]
+    half* d_moe_gu = nullptr;          // [8 * 16 * 3072]
+    int2* d_moe_mid_i8 = nullptr;      // [8 * 16 * 1536 / 8]
+    float* d_moe_mid_sc = nullptr;     // [8 * 16 * 6]
+    half* d_moe_dn = nullptr;          // [8 * 16 * 1536]
+    half* d_moe_lat = nullptr;         // [8 * 1536]
+    half* d_moe_out = nullptr;         // [8 * 3072]
+    half* d_sh_g = nullptr;            // [8 * 1536]
+    half* d_sh_u = nullptr;            // [8 * 1536]
+    half* d_sh_out = nullptr;          // [8 * 3072]
 
-    float* d_logits = nullptr;         // [vocab_size]
+    float* d_logits = nullptr;         // [8 * vocab_size]
     std::vector<float> h_logits;
 
-    // Device-side scalar params for CUDA Graph replay + GPU argmax scratch
-    int* d_tok_pos = nullptr;          // [2]: {token_id, pos}
-    int* h_tok_pos = nullptr;          // pinned [2]
-    float* d_arg_val = nullptr;        // [256]
-    int* d_arg_idx = nullptr;          // [256]
-    int* d_argmax = nullptr;           // [1]
-    int* h_argmax = nullptr;           // pinned [1]
+    // Device-side scalar/batch controls for CUDA Graph replay + GPU argmax
+    int* d_batch_ids = nullptr;        // [8]
+    int* d_base_pos = nullptr;         // [1]
+    int* h_batch_ids = nullptr;        // pinned [8]
+    int* h_base_pos = nullptr;         // pinned [1]
+    float* d_arg_val = nullptr;        // [8 * 256]
+    int* d_arg_idx = nullptr;          // [8 * 256]
+    int* d_batch_argmax = nullptr;     // [8]
+    int* h_batch_argmax = nullptr;     // pinned [8]
 
-    // MLA KV Caches: SWA layers hold 512 slots; Full layers hold max_ctx slots
+    // DFly2.1 scratch
+    int* d_df_anchor_pos = nullptr;    // [2]: {bonus_tok, pos}
+    int* h_df_anchor_pos = nullptr;    // pinned [2]
+    half* d_df_target_h = nullptr;     // [3072]
+    int* d_df_block_ids = nullptr;     // [7]
+    int* d_df_verify_ids = nullptr;    // [8]: [bonus, draft_0..6]
+    int* h_df_verify_ids = nullptr;    // pinned [8]
+    half* d_df_h = nullptr;            // [7 * 3072]
+    half* d_df_kv = nullptr;           // [7 * 576]
+    half* d_df_mlp_g = nullptr;        // [7 * 9216]
+    half* d_df_mlp_u = nullptr;        // [7 * 9216]
+    half* d_df_cat = nullptr;          // [6144]
+    half* d_df_fused = nullptr;        // [3072]
+    half* d_df_prev_emb = nullptr;     // [3072]
+    half* d_df_lc_g = nullptr;         // [3072]
+    half* d_df_lc_u = nullptr;         // [3072]
+    half* d_df_lc_low = nullptr;       // [128]
+    int2* d_df_lc_low_i8 = nullptr;    // [16] (= 8 int4)
+    float* d_df_lc_low_sc = nullptr;   // [1]
+    float* d_df_base_logits = nullptr; // [7 * vocab_size]
+
+    // MLA KV Caches: SWA layers hold 1024-slot ring buffer; Full layers hold max_ctx slots
     half* kv_caches[HY_LAYERS] = {};
     size_t kv_total_bytes = 0;
 
-    void init(int ctx_len, uint32_t vocab_size) {
+    void init(int ctx_len, uint32_t vocab_size, bool alloc_dfly) {
         max_ctx = ctx_len;
         auto alloc = [](auto** p, size_t n) { CUDA_CHECK(cudaMalloc(p, n * sizeof(**p))); };
-        alloc(&d_hc, HY_HCH);
-        alloc(&d_cur, HY_H);
-        alloc(&d_norm, HY_H);
-        alloc(&d_post, HY_HC);
-        alloc(&d_x_i8, (HY_NH_MAX * HY_V_DIM) / 8);
-        alloc(&d_x_sc, (HY_NH_MAX * HY_V_DIM) / 256);
+        alloc(&d_hc, (size_t)HY_B_MAX * HY_HCH);
+        alloc(&d_cur, (size_t)HY_B_MAX * HY_H);
+        alloc(&d_norm, (size_t)HY_B_MAX * HY_H);
+        alloc(&d_post, (size_t)HY_B_MAX * HY_HC);
+        alloc(&d_x_i8, (size_t)HY_B_MAX * (HY_NH_MAX * HY_V_DIM) / 8);
+        alloc(&d_x_sc, (size_t)HY_B_MAX * (HY_NH_MAX * HY_V_DIM) / 256);
 
-        alloc(&d_qr, HY_Q_RANK);
-        alloc(&d_q, HY_NH_MAX * HY_QK_DIM);
-        alloc(&d_kv_a, HY_KV_STRIDE);
-        alloc(&d_q_abs, HY_NH_MAX * HY_KV_RANK);
-        alloc(&d_o_lat, HY_NH_MAX * HY_KV_RANK);
-        alloc(&d_attn_gate, HY_NH_MAX * HY_V_DIM);
-        alloc(&d_attn_out, HY_NH_MAX * HY_V_DIM);
-        alloc(&d_block_out, HY_H);
+        alloc(&d_qr, (size_t)HY_B_MAX * HY_Q_RANK);
+        alloc(&d_q, (size_t)HY_B_MAX * HY_NH_MAX * HY_QK_DIM);
+        alloc(&d_kv_a, (size_t)HY_B_MAX * HY_KV_STRIDE);
+        alloc(&d_q_abs, (size_t)HY_B_MAX * HY_NH_MAX * HY_KV_RANK);
+        alloc(&d_o_lat, (size_t)HY_B_MAX * HY_NH_MAX * HY_KV_RANK);
+        alloc(&d_attn_gate, (size_t)HY_B_MAX * HY_NH_MAX * HY_V_DIM);
+        alloc(&d_attn_out, (size_t)HY_B_MAX * HY_NH_MAX * HY_V_DIM);
+        alloc(&d_block_out, (size_t)HY_B_MAX * HY_H);
 
-        alloc(&d_dense_g, HY_DENSE_FF);
-        alloc(&d_dense_u, HY_DENSE_FF);
-        alloc(&d_router_logits, HY_EXPERTS);
-        alloc(&d_topk_ids, HY_TOPK);
-        alloc(&d_topk_w, HY_TOPK);
-        alloc(&d_routed_in, HY_MOE_LAT);
-        alloc(&d_moe_gu, HY_TOPK * 2 * HY_MOE_I);
-        alloc(&d_moe_mid_i8, HY_TOPK * (HY_MOE_I / 8));
-        alloc(&d_moe_mid_sc, HY_TOPK * (HY_MOE_I / 256));
-        alloc(&d_moe_dn, HY_TOPK * HY_MOE_LAT);
-        alloc(&d_moe_lat, HY_MOE_LAT);
-        alloc(&d_moe_out, HY_H);
-        alloc(&d_sh_g, HY_MOE_I);
-        alloc(&d_sh_u, HY_MOE_I);
-        alloc(&d_sh_out, HY_H);
+        alloc(&d_dense_g, (size_t)HY_B_MAX * HY_DENSE_FF);
+        alloc(&d_dense_u, (size_t)HY_B_MAX * HY_DENSE_FF);
+        alloc(&d_router_logits, (size_t)HY_B_MAX * HY_EXPERTS);
+        alloc(&d_topk_ids, (size_t)HY_B_MAX * HY_TOPK);
+        alloc(&d_topk_w, (size_t)HY_B_MAX * HY_TOPK);
+        alloc(&d_uniq_exp, (size_t)HY_B_MAX * HY_TOPK);
+        alloc(&d_uniq_cnt, (size_t)HY_B_MAX * HY_TOPK);
+        alloc(&d_uniq_slots, (size_t)HY_B_MAX * HY_TOPK * HY_B_MAX);
+        alloc(&d_n_uniq, 1);
+        alloc(&d_routed_in, (size_t)HY_B_MAX * HY_MOE_LAT);
+        alloc(&d_moe_gu, (size_t)HY_B_MAX * HY_TOPK * 2 * HY_MOE_I);
+        alloc(&d_moe_mid_i8, (size_t)HY_B_MAX * HY_TOPK * (HY_MOE_I / 8));
+        alloc(&d_moe_mid_sc, (size_t)HY_B_MAX * HY_TOPK * (HY_MOE_I / 256));
+        alloc(&d_moe_dn, (size_t)HY_B_MAX * HY_TOPK * HY_MOE_LAT);
+        alloc(&d_moe_lat, (size_t)HY_B_MAX * HY_MOE_LAT);
+        alloc(&d_moe_out, (size_t)HY_B_MAX * HY_H);
+        alloc(&d_sh_g, (size_t)HY_B_MAX * HY_MOE_I);
+        alloc(&d_sh_u, (size_t)HY_B_MAX * HY_MOE_I);
+        alloc(&d_sh_out, (size_t)HY_B_MAX * HY_H);
 
-        alloc(&d_logits, vocab_size);
+        alloc(&d_logits, (size_t)HY_B_MAX * vocab_size);
         h_logits.resize(vocab_size);
 
-        alloc(&d_tok_pos, 2);
-        CUDA_CHECK(cudaHostAlloc(&h_tok_pos, 2 * sizeof(int), cudaHostAllocDefault));
-        h_tok_pos[0] = 0; h_tok_pos[1] = 0;
-        CUDA_CHECK(cudaMemcpy(d_tok_pos, h_tok_pos, 2 * sizeof(int), cudaMemcpyHostToDevice));
-        alloc(&d_arg_val, 256);
-        alloc(&d_arg_idx, 256);
-        alloc(&d_argmax, 1);
-        CUDA_CHECK(cudaHostAlloc(&h_argmax, sizeof(int), cudaHostAllocDefault));
+        alloc(&d_batch_ids, HY_B_MAX);
+        alloc(&d_base_pos, 1);
+        CUDA_CHECK(cudaHostAlloc(&h_batch_ids, HY_B_MAX * sizeof(int), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_base_pos, sizeof(int), cudaHostAllocDefault));
+        memset(h_batch_ids, 0, HY_B_MAX * sizeof(int));
+        h_base_pos[0] = 0;
+        CUDA_CHECK(cudaMemcpy(d_batch_ids, h_batch_ids, HY_B_MAX * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_base_pos, h_base_pos, sizeof(int), cudaMemcpyHostToDevice));
+
+        alloc(&d_arg_val, HY_B_MAX * 256);
+        alloc(&d_arg_idx, HY_B_MAX * 256);
+        alloc(&d_batch_argmax, HY_B_MAX);
+        CUDA_CHECK(cudaHostAlloc(&h_batch_argmax, HY_B_MAX * sizeof(int), cudaHostAllocDefault));
+
+        if (alloc_dfly) {
+            alloc(&d_df_anchor_pos, 2);
+            CUDA_CHECK(cudaHostAlloc(&h_df_anchor_pos, 2 * sizeof(int), cudaHostAllocDefault));
+            h_df_anchor_pos[0] = 0; h_df_anchor_pos[1] = 0;
+            CUDA_CHECK(cudaMemcpy(d_df_anchor_pos, h_df_anchor_pos, 2 * sizeof(int), cudaMemcpyHostToDevice));
+            alloc(&d_df_target_h, HY_H);
+            alloc(&d_df_block_ids, DFLY_QWIDTH);
+            alloc(&d_df_verify_ids, DFLY_VWIDTH);
+            CUDA_CHECK(cudaHostAlloc(&h_df_verify_ids, DFLY_VWIDTH * sizeof(int), cudaHostAllocDefault));
+            alloc(&d_df_h, DFLY_QWIDTH * HY_H);
+            alloc(&d_df_kv, DFLY_QWIDTH * HY_KV_STRIDE);
+            alloc(&d_df_mlp_g, DFLY_QWIDTH * DFLY_INTER);
+            alloc(&d_df_mlp_u, DFLY_QWIDTH * DFLY_INTER);
+            alloc(&d_df_cat, 2 * HY_H);
+            alloc(&d_df_fused, HY_H);
+            alloc(&d_df_prev_emb, HY_H);
+            alloc(&d_df_lc_g, DFLY_LC_INTER);
+            alloc(&d_df_lc_u, DFLY_LC_INTER);
+            alloc(&d_df_lc_low, DFLY_LC_RANK);
+            alloc(&d_df_lc_low_i8, DFLY_LC_RANK / 8);
+            alloc(&d_df_lc_low_sc, 1);
+            alloc(&d_df_base_logits, (size_t)DFLY_QWIDTH * vocab_size);
+        }
 
         for (int li = 0; li < HY_LAYERS; ++li) {
-            int cap = HY_IS_SWA[li] ? HY_SWA_WIN : max_ctx;
+            int cap = HY_IS_SWA[li] ? HY_SWA_CAP : max_ctx;
             size_t bytes = (size_t)cap * HY_KV_STRIDE * sizeof(half);
             CUDA_CHECK(cudaMalloc(&kv_caches[li], bytes));
             CUDA_CHECK(cudaMemset(kv_caches[li], 0, bytes));
             kv_total_bytes += bytes;
         }
-        fprintf(stderr, "[hy41] KV cache allocated for ctx=%d -> %.1f MiB (31 SWA@512 + 11 Full@%d)\n",
-                max_ctx, kv_total_bytes / (1024.0 * 1024.0), max_ctx);
+        fprintf(stderr, "[hy41] KV cache allocated for ctx=%d -> %.1f MiB (31 SWA@%d + 11 Full@%d)\n",
+                max_ctx, kv_total_bytes / (1024.0 * 1024.0), HY_SWA_CAP, max_ctx);
     }
 
     ~Hy41State() {
@@ -1921,35 +2101,48 @@ struct Hy41State {
         cudaFree(d_o_lat); cudaFree(d_attn_gate); cudaFree(d_attn_out); cudaFree(d_block_out);
         cudaFree(d_dense_g); cudaFree(d_dense_u);
         cudaFree(d_router_logits); cudaFree(d_topk_ids); cudaFree(d_topk_w);
+        cudaFree(d_uniq_exp); cudaFree(d_uniq_cnt); cudaFree(d_uniq_slots); cudaFree(d_n_uniq);
         cudaFree(d_routed_in); cudaFree(d_moe_gu); cudaFree(d_moe_mid_i8); cudaFree(d_moe_mid_sc);
         cudaFree(d_moe_dn); cudaFree(d_moe_lat); cudaFree(d_moe_out);
         cudaFree(d_sh_g); cudaFree(d_sh_u); cudaFree(d_sh_out);
         cudaFree(d_logits);
-        cudaFree(d_tok_pos); cudaFreeHost(h_tok_pos);
-        cudaFree(d_arg_val); cudaFree(d_arg_idx); cudaFree(d_argmax); cudaFreeHost(h_argmax);
+        cudaFree(d_batch_ids); cudaFree(d_base_pos); cudaFreeHost(h_batch_ids); cudaFreeHost(h_base_pos);
+        cudaFree(d_arg_val); cudaFree(d_arg_idx); cudaFree(d_batch_argmax); cudaFreeHost(h_batch_argmax);
+        if (d_df_anchor_pos) {
+            cudaFree(d_df_anchor_pos); cudaFreeHost(h_df_anchor_pos);
+            cudaFree(d_df_target_h); cudaFree(d_df_block_ids);
+            cudaFree(d_df_verify_ids); cudaFreeHost(h_df_verify_ids);
+            cudaFree(d_df_h); cudaFree(d_df_kv); cudaFree(d_df_mlp_g); cudaFree(d_df_mlp_u);
+            cudaFree(d_df_cat); cudaFree(d_df_fused); cudaFree(d_df_prev_emb);
+            cudaFree(d_df_lc_g); cudaFree(d_df_lc_u); cudaFree(d_df_lc_low);
+            cudaFree(d_df_lc_low_i8); cudaFree(d_df_lc_low_sc); cudaFree(d_df_base_logits);
+        }
         for (int li = 0; li < HY_LAYERS; ++li) if (kv_caches[li]) cudaFree(kv_caches[li]);
     }
 };
 
-static inline void launch_q8(const Q8Mat& w, const int2* x_i8, const float* x_sc, half* out, cudaStream_t s) {
+template <int NB>
+static inline void launch_q8_batch(const Q8Mat& w, const int2* x_i8, const float* x_sc, half* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    q8_dp4a_gemv_kernel<half><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    q8_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
 }
 
-static inline void launch_q8_f32(const Q8Mat& w, const int2* x_i8, const float* x_sc, float* out, cudaStream_t s) {
+template <int NB>
+static inline void launch_q8_batch_f32(const Q8Mat& w, const int2* x_i8, const float* x_sc, float* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    q8_dp4a_gemv_kernel<float><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    q8_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
 }
 
-static void hy41_emit_forward(const Hy41Model& M, Hy41State& S, bool compute_logits, bool greedy_argmax, cudaStream_t s) {
-    const int* d_token_id = S.d_tok_pos + 0;
-    const int* d_pos      = S.d_tok_pos + 1;
-
-    // 1. Embed -> 4 parallel iHC streams
+// Batched 220B Target Forward Pass (NB = 1 for tail/single decode, NB = 8 for prefill & DFly2.1 verification!)
+template <int NB>
+static void hy41_emit_forward_batch(
+    const Hy41Model& M, Hy41State& S, const int* d_token_ids, const int* d_base_pos,
+    bool compute_logits, bool greedy_argmax, cudaStream_t s) {
+    // 1. Embed NB tokens -> 4 parallel iHC streams each
     if (M.embed_qtype == TYPE_Q8) {
-        embed_q8_hc4_kernel<<<HY_H / 256, 32, 0, s>>>(d_token_id, M.embed_s0, M.embed_q, M.d_signs, S.d_hc);
+        embed_q8_hc4_batch_kernel<<<dim3(HY_H / 256, NB), 32, 0, s>>>(d_token_ids, M.embed_s0, M.embed_q, M.d_signs, S.d_hc);
     } else {
-        embed_bf16_hc4_kernel<<<(HY_H + 255) / 256, 256, 0, s>>>(d_token_id, M.embed_bf16, S.d_hc);
+        embed_bf16_hc4_batch_kernel<<<dim3((HY_H + 255) / 256, NB), 256, 0, s>>>(d_token_ids, M.embed_bf16, S.d_hc);
     }
 
     // 2. 42 Transformer layers
@@ -1957,103 +2150,209 @@ static void hy41_emit_forward(const Hy41Model& M, Hy41State& S, bool compute_log
         const LayerWeights& L = M.layers[li];
         const int nh = L.n_head;
         const float rope_theta = L.is_swa ? HY_ROPE_SWA : HY_ROPE_FULL;
-        const int cap = L.is_swa ? HY_SWA_WIN : S.max_ctx;
 
         // --- Attention Block ---
-        ihc_pre_kernel<<<1, 256, 0, s>>>(S.d_hc, L.hc_attn_fn, L.hc_attn_base, L.hc_attn_scale, S.d_cur, S.d_post);
-        rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_cur, L.attn_norm, HY_H, HY_RMS_EPS, S.d_norm);
-        rht256_i8_kernel<<<HY_H / 256, 32, 0, s>>>(S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
+        ihc_pre_batch_kernel<<<NB, 256, 0, s>>>(S.d_hc, L.hc_attn_fn, L.hc_attn_base, L.hc_attn_scale, S.d_cur, S.d_post);
+        rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_cur, L.attn_norm, HY_H, HY_RMS_EPS, S.d_norm);
+        rht256_i8_batch_kernel<<<dim3(HY_H / 256, NB), 32, 0, s>>>(HY_H, S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
 
-        // Q_a, KV_a, and linear_gate all consume the same pre-norm input!
-        launch_q8(L.wq_a, S.d_x_i8, S.d_x_sc, S.d_qr, s);
-        launch_q8(L.wkv_a, S.d_x_i8, S.d_x_sc, S.d_kv_a, s);
+        launch_q8_batch<NB>(L.wq_a, S.d_x_i8, S.d_x_sc, S.d_qr, s);
+        launch_q8_batch<NB>(L.wkv_a, S.d_x_i8, S.d_x_sc, S.d_kv_a, s);
         if (L.linear_gate_q8.q) {
-            launch_q8(L.linear_gate_q8, S.d_x_i8, S.d_x_sc, S.d_attn_gate, s);
+            launch_q8_batch<NB>(L.linear_gate_q8, S.d_x_i8, S.d_x_sc, S.d_attn_gate, s);
         } else {
-            fp16_gemv_kernel<half><<<(L.linear_gate.M + 15) / 16, 256, 0, s>>>(
+            fp16_gemm_kernel<half, NB><<<(L.linear_gate.M + 15) / 16, 256, 0, s>>>(
                 L.linear_gate.M, L.linear_gate.K, (const int4*)L.linear_gate.w, (const int4*)S.d_norm, S.d_attn_gate);
         }
 
-        rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_qr, L.q_a_norm, HY_Q_RANK, HY_RMS_EPS, S.d_qr);
-        rht256_i8_kernel<<<HY_Q_RANK / 256, 32, 0, s>>>(S.d_qr, M.d_signs, S.d_x_i8, S.d_x_sc);
-        launch_q8(L.wq_b, S.d_x_i8, S.d_x_sc, S.d_q, s);
+        rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_qr, L.q_a_norm, HY_Q_RANK, HY_RMS_EPS, S.d_qr);
+        rht256_i8_batch_kernel<<<dim3(HY_Q_RANK / 256, NB), 32, 0, s>>>(HY_Q_RANK, S.d_qr, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<NB>(L.wq_b, S.d_x_i8, S.d_x_sc, S.d_q, s);
 
-        // Interleaved RoPE on Q_pe + KV norm/RHT256/RoPE -> KV cache slot
-        hy_interleaved_rope_q_kernel<<<nh, 32, 0, s>>>(S.d_q, nh, d_pos, rope_theta);
-        hy_kv_norm_rot_store_kernel<<<1, 256, 0, s>>>(
-            S.d_kv_a, L.kv_a_norm, M.d_signs, d_pos, cap, L.is_swa ? 1 : 0, rope_theta, S.kv_caches[li]);
+        hy_interleaved_rope_q_batch_kernel<<<dim3(nh, NB), 32, 0, s>>>(S.d_q, nh, d_base_pos, rope_theta);
+        hy_kv_norm_rot_store_batch_kernel<<<NB, 256, 0, s>>>(
+            S.d_kv_a, L.kv_a_norm, M.d_signs, d_base_pos, L.is_swa ? 1 : 0, 0, rope_theta, S.kv_caches[li]);
 
-        // Absorbed MLA: Q_abs_rot -> Attention w/ Sink & Window -> Coalesced dp4a V_proj * sigmoid(gate)
-        mla_q_absorb_q8_kernel<<<nh, 128, 0, s>>>(S.d_q, L.wkv_b.s0, (const uint32_t*)L.wkv_b.q, S.d_q_abs);
-        mla_attn_sink_kernel<<<nh, 256, 0, s>>>(
-            S.d_q_abs, S.d_q, S.kv_caches[li], L.attn_sinks, d_pos, cap, L.is_swa ? 1 : 0, S.d_o_lat);
-        mla_v_proj_gate_q8_kernel<<<dim3(nh, 4), 256, 0, s>>>(
-            S.d_o_lat, L.wkv_b.s0, L.wkv_b.q, S.d_attn_gate, S.d_attn_out);
+        mla_q_absorb_q8_batch_kernel<NB><<<nh, 128, 0, s>>>(nh, S.d_q, L.wkv_b.s0, (const uint32_t*)L.wkv_b.q, S.d_q_abs);
+        mla_attn_sink_batch_kernel<<<dim3(nh, NB), 256, 0, s>>>(
+            nh, S.d_q_abs, S.d_q, S.kv_caches[li], L.attn_sinks, d_base_pos, L.is_swa ? 1 : 0, S.d_o_lat);
+        mla_v_proj_gate_q8_batch_kernel<NB><<<dim3(nh, 4), 256, 0, s>>>(
+            nh, S.d_o_lat, L.wkv_b.s0, L.wkv_b.q, S.d_attn_gate, S.d_attn_out);
 
-        // O_proj -> post_proj_norm -> iHC post
-        rht256_i8_kernel<<<(nh * HY_V_DIM) / 256, 32, 0, s>>>(S.d_attn_out, M.d_signs, S.d_x_i8, S.d_x_sc);
-        launch_q8(L.wo, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
-        rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_block_out, L.attn_post_norm, HY_H, HY_RMS_EPS, S.d_block_out);
-        ihc_post_kernel<<<HY_H / 256, 256, 0, s>>>(S.d_hc, S.d_block_out, S.d_post);
+        rht256_i8_batch_kernel<<<dim3((nh * HY_V_DIM) / 256, NB), 32, 0, s>>>(nh * HY_V_DIM, S.d_attn_out, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<NB>(L.wo, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
+        rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_block_out, L.attn_post_norm, HY_H, HY_RMS_EPS, S.d_block_out);
+        ihc_post_batch_kernel<<<dim3(HY_H / 256, NB), 256, 0, s>>>(S.d_hc, S.d_block_out, S.d_post);
 
         // --- FFN / Latent MoE Block ---
-        ihc_pre_kernel<<<1, 256, 0, s>>>(S.d_hc, L.hc_mlp_fn, L.hc_mlp_base, L.hc_mlp_scale, S.d_cur, S.d_post);
-        rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_cur, L.ffn_norm, HY_H, HY_RMS_EPS, S.d_norm);
-        rht256_i8_kernel<<<HY_H / 256, 32, 0, s>>>(S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
+        ihc_pre_batch_kernel<<<NB, 256, 0, s>>>(S.d_hc, L.hc_mlp_fn, L.hc_mlp_base, L.hc_mlp_scale, S.d_cur, S.d_post);
+        rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_cur, L.ffn_norm, HY_H, HY_RMS_EPS, S.d_norm);
+        rht256_i8_batch_kernel<<<dim3(HY_H / 256, NB), 32, 0, s>>>(HY_H, S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
 
         if (L.is_dense) {
-            launch_q8(L.dense_gate, S.d_x_i8, S.d_x_sc, S.d_dense_g, s);
-            launch_q8(L.dense_up,   S.d_x_i8, S.d_x_sc, S.d_dense_u, s);
-            swiglu_rht256_i8_kernel<<<HY_DENSE_FF / 256, 32, 0, s>>>(S.d_dense_g, S.d_dense_u, M.d_signs, S.d_x_i8, S.d_x_sc);
-            launch_q8(L.dense_down, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
+            launch_q8_batch<NB>(L.dense_gate, S.d_x_i8, S.d_x_sc, S.d_dense_g, s);
+            launch_q8_batch<NB>(L.dense_up,   S.d_x_i8, S.d_x_sc, S.d_dense_u, s);
+            swiglu_rht256_i8_batch_kernel<<<dim3(HY_DENSE_FF / 256, NB), 32, 0, s>>>(
+                HY_DENSE_FF, S.d_dense_g, S.d_dense_u, M.d_signs, S.d_x_i8, S.d_x_sc);
+            launch_q8_batch<NB>(L.dense_down, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
         } else {
-            // Router (FP16) + Shared Expert gate/up + Latent Down Proj (all consume d_norm / d_x_i8)
-            fp16_gemv_kernel<float><<<(HY_EXPERTS + 15) / 16, 256, 0, s>>>(
+            fp16_gemm_kernel<float, NB><<<(HY_EXPERTS + 15) / 16, 256, 0, s>>>(
                 HY_EXPERTS, HY_H, (const int4*)L.moe_gate.w, (const int4*)S.d_norm, S.d_router_logits);
-            hy_router_top16_kernel<<<1, 256, 0, s>>>(S.d_router_logits, L.moe_bias, S.d_topk_ids, S.d_topk_w);
+            hy_router_top16_batch_kernel<<<NB, 256, 0, s>>>(S.d_router_logits, L.moe_bias, S.d_topk_ids, S.d_topk_w);
+            moe_group_unique_kernel<<<1, 256, 0, s>>>(
+                NB * HY_TOPK, S.d_topk_ids, S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq);
 
-            launch_q8(L.sh_gate, S.d_x_i8, S.d_x_sc, S.d_sh_g, s);
-            launch_q8(L.sh_up,   S.d_x_i8, S.d_x_sc, S.d_sh_u, s);
-            launch_q8(L.routed_down, S.d_x_i8, S.d_x_sc, S.d_routed_in, s);
+            launch_q8_batch<NB>(L.sh_gate, S.d_x_i8, S.d_x_sc, S.d_sh_g, s);
+            launch_q8_batch<NB>(L.sh_up,   S.d_x_i8, S.d_x_sc, S.d_sh_u, s);
+            launch_q8_batch<NB>(L.routed_down, S.d_x_i8, S.d_x_sc, S.d_routed_in, s);
 
-            // Shared expert down
-            swiglu_rht256_i8_kernel<<<HY_MOE_I / 256, 32, 0, s>>>(S.d_sh_g, S.d_sh_u, M.d_signs, S.d_x_i8, S.d_x_sc);
-            launch_q8(L.sh_down, S.d_x_i8, S.d_x_sc, S.d_sh_out, s);
+            swiglu_rht256_i8_batch_kernel<<<dim3(HY_MOE_I / 256, NB), 32, 0, s>>>(
+                HY_MOE_I, S.d_sh_g, S.d_sh_u, M.d_signs, S.d_x_i8, S.d_x_sc);
+            launch_q8_batch<NB>(L.sh_down, S.d_x_i8, S.d_x_sc, S.d_sh_out, s);
 
-            // Top-16 Routed Latent Experts (TYPE_MOE_MIXED)
-            rht256_i8_kernel<<<HY_MOE_LAT / 256, 32, 0, s>>>(S.d_routed_in, M.d_signs, S.d_x_i8, S.d_x_sc);
-            moe_mixed_dp4a_kernel<<<dim3((2 * HY_MOE_I + 15) / 16, HY_TOPK), 256, 0, s>>>(
-                2 * HY_MOE_I, HY_MOE_LAT, false, S.d_topk_ids, L.moe_gu,
+            // Deduplicated half-warp MoE: loads each unique active expert ONCE across all NB tokens!
+            rht256_i8_batch_kernel<<<dim3(HY_MOE_LAT / 256, NB), 32, 0, s>>>(HY_MOE_LAT, S.d_routed_in, M.d_signs, S.d_x_i8, S.d_x_sc);
+            moe_mixed_grouped_dp4a_kernel<NB><<<dim3((2 * HY_MOE_I + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
+                2 * HY_MOE_I, HY_MOE_LAT, false,
+                S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq, L.moe_gu,
                 M.d_cb4_i1, M.cb4_scale, M.d_cb8_i2, M.cb8_scale,
                 (const int4*)S.d_x_i8, S.d_x_sc, S.d_moe_gu);
-            moe_clamped_swiglu_rht256_i8_kernel<<<dim3(HY_MOE_I / 256, HY_TOPK), 32, 0, s>>>(
+            moe_clamped_swiglu_rht256_i8_kernel<<<dim3(HY_MOE_I / 256, NB * HY_TOPK), 32, 0, s>>>(
                 S.d_moe_gu, M.d_signs, S.d_moe_mid_i8, S.d_moe_mid_sc);
-            moe_mixed_dp4a_kernel<<<dim3((HY_MOE_LAT + 15) / 16, HY_TOPK), 256, 0, s>>>(
-                HY_MOE_LAT, HY_MOE_I, true, S.d_topk_ids, L.moe_dn,
+            moe_mixed_grouped_dp4a_kernel<NB><<<dim3((HY_MOE_LAT + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
+                HY_MOE_LAT, HY_MOE_I, true,
+                S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq, L.moe_dn,
                 M.d_cb4_i1, M.cb4_scale, M.d_cb8_i2, M.cb8_scale,
                 (const int4*)S.d_moe_mid_i8, S.d_moe_mid_sc, S.d_moe_dn);
 
-            moe_weighted_sum_kernel<<<HY_MOE_LAT / 256, 256, 0, s>>>(S.d_moe_dn, S.d_topk_w, S.d_moe_lat);
-            rht256_i8_kernel<<<HY_MOE_LAT / 256, 32, 0, s>>>(S.d_moe_lat, M.d_signs, S.d_x_i8, S.d_x_sc);
-            launch_q8(L.routed_up, S.d_x_i8, S.d_x_sc, S.d_moe_out, s);
-            add_vec_kernel<<<HY_H / 256, 256, 0, s>>>(S.d_moe_out, S.d_sh_out, HY_H, S.d_block_out);
+            moe_weighted_sum_batch_kernel<<<dim3(HY_MOE_LAT / 256, NB), 256, 0, s>>>(S.d_moe_dn, S.d_topk_w, S.d_moe_lat);
+            rht256_i8_batch_kernel<<<dim3(HY_MOE_LAT / 256, NB), 32, 0, s>>>(HY_MOE_LAT, S.d_moe_lat, M.d_signs, S.d_x_i8, S.d_x_sc);
+            launch_q8_batch<NB>(L.routed_up, S.d_x_i8, S.d_x_sc, S.d_moe_out, s);
+            add_vec_batch_kernel<<<(NB * HY_H + 255) / 256, 256, 0, s>>>(S.d_moe_out, S.d_sh_out, NB * HY_H, S.d_block_out);
         }
 
-        rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_block_out, L.ffn_post_norm, HY_H, HY_RMS_EPS, S.d_block_out);
-        ihc_post_kernel<<<HY_H / 256, 256, 0, s>>>(S.d_hc, S.d_block_out, S.d_post);
+        rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_block_out, L.ffn_post_norm, HY_H, HY_RMS_EPS, S.d_block_out);
+        ihc_post_batch_kernel<<<dim3(HY_H / 256, NB), 256, 0, s>>>(S.d_hc, S.d_block_out, S.d_post);
     }
 
     if (!compute_logits) return;
 
-    // 3. iHC Head -> final_norm -> lm_head
-    ihc_head_kernel<<<1, 256, 0, s>>>(S.d_hc, M.hc_head_fn, M.hc_head_base, M.hc_head_scale, S.d_cur);
-    rmsnorm_kernel<<<1, 256, 0, s>>>(S.d_cur, M.final_norm, HY_H, HY_RMS_EPS, S.d_norm);
-    rht256_i8_kernel<<<HY_H / 256, 32, 0, s>>>(S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
-    launch_q8_f32(M.lm_head, S.d_x_i8, S.d_x_sc, S.d_logits, s);
+    // 3. iHC Head -> final_norm (S.d_norm holds post-final_norm hidden state for DFly2.1!) -> lm_head
+    ihc_head_batch_kernel<<<NB, 256, 0, s>>>(S.d_hc, M.hc_head_fn, M.hc_head_base, M.hc_head_scale, S.d_cur);
+    rmsnorm_batch_kernel<<<NB, 256, 0, s>>>(S.d_cur, M.final_norm, HY_H, HY_RMS_EPS, S.d_norm);
+    rht256_i8_batch_kernel<<<dim3(HY_H / 256, NB), 32, 0, s>>>(HY_H, S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
+    launch_q8_batch_f32<NB>(M.lm_head, S.d_x_i8, S.d_x_sc, S.d_logits, s);
 
     if (greedy_argmax) {
-        argmax_stage1_kernel<<<256, 256, 0, s>>>(S.d_logits, (int)M.hdr.vocab_size, S.d_arg_val, S.d_arg_idx);
-        argmax_stage2_kernel<<<1, 256, 0, s>>>(S.d_arg_val, S.d_arg_idx, 256, S.d_argmax);
+        argmax_batch_stage1_kernel<<<dim3(256, NB), 256, 0, s>>>(S.d_logits, (int)M.hdr.vocab_size, S.d_arg_val, S.d_arg_idx);
+        argmax_batch_stage2_kernel<<<NB, 256, 0, s>>>(S.d_arg_val, S.d_arg_idx, S.d_batch_argmax);
+    }
+}
+
+// DFly2.1 Parallel Block-Diffusion Speculative Drafter (NB = 7, 100% On-GPU, Graph-Safe!)
+// Reads S.d_df_anchor_pos[0..1] ({bonus_tok, pos}) and S.d_df_target_h (post-final_norm at pos-1).
+// Writes S.d_df_verify_ids[0..7] = [bonus_tok, draft_0..6] directly on GPU!
+static void hy41_emit_dfly_draft(const Hy41Model& M, Hy41State& S, cudaStream_t s) {
+    const DFlyWeights& D = M.dfly;
+    const int* d_anchor = S.d_df_anchor_pos + 0;
+    const int* d_pos    = S.d_df_anchor_pos + 1;
+
+    // 1. Build [bonus_tok, MASK x 6] and embed -> S.d_df_h[7, 3072]
+    dfly_init_block_ids_kernel<<<1, 32, 0, s>>>(d_anchor, S.d_df_block_ids, S.d_df_verify_ids);
+    if (M.embed_qtype == TYPE_Q8) {
+        embed_q8_flat_batch_kernel<<<dim3(HY_H / 256, DFLY_QWIDTH), 32, 0, s>>>(
+            S.d_df_block_ids, M.embed_s0, M.embed_q, M.d_signs, S.d_df_h);
+    } else {
+        embed_bf16_flat_batch_kernel<<<dim3((HY_H + 255) / 256, DFLY_QWIDTH), 256, 0, s>>>(
+            S.d_df_block_ids, M.embed_bf16, S.d_df_h);
+    }
+
+    // 2. MTPFusion (fuse012): cat([enorm(anchor_emb), hnorm(target_hidden)]) -> eh_proj -> add to slots 0, 1, 2
+    rmsnorm_concat2_kernel<<<2, 256, 0, s>>>(S.d_df_h, D.enorm, S.d_df_target_h, D.hnorm, S.d_df_cat);
+    rht256_i8_batch_kernel<<<dim3((2 * HY_H) / 256, 1), 32, 0, s>>>(2 * HY_H, S.d_df_cat, M.d_signs, S.d_x_i8, S.d_x_sc);
+    launch_q8_batch<1>(D.eh_proj, S.d_x_i8, S.d_x_sc, S.d_df_fused, s);
+    dfly_fuse012_add_kernel<<<HY_H / 256, 256, 0, s>>>(S.d_df_h, S.d_df_fused, D.fuse_g0, D.fuse_g1, D.fuse_g2);
+
+    // 3. 5 Dense Gated-MLA Layers sharing Target KV Caches [25, 29, 33, 37, 41]
+    for (int di = 0; di < DFLY_LAYERS; ++di) {
+        const DFlyLayerWeights& DL = D.layers[di];
+        int tl = DFLY_TARGET_KV[di];
+
+        // Attention (pre-norm residual, causal dual-source KV, post_proj_norm)
+        rmsnorm_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(S.d_df_h, DL.attn_norm, HY_H, HY_RMS_EPS, S.d_norm);
+        rht256_i8_batch_kernel<<<dim3(HY_H / 256, DFLY_QWIDTH), 32, 0, s>>>(HY_H, S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
+
+        launch_q8_batch<DFLY_QWIDTH>(DL.wq_a, S.d_x_i8, S.d_x_sc, S.d_qr, s);
+        launch_q8_batch<DFLY_QWIDTH>(DL.wkv_a, S.d_x_i8, S.d_x_sc, S.d_kv_a, s);
+        if (DL.linear_gate_q8.q) {
+            launch_q8_batch<DFLY_QWIDTH>(DL.linear_gate_q8, S.d_x_i8, S.d_x_sc, S.d_attn_gate, s);
+        } else {
+            fp16_gemm_kernel<half, DFLY_QWIDTH><<<(DL.linear_gate.M + 15) / 16, 256, 0, s>>>(
+                DL.linear_gate.M, DL.linear_gate.K, (const int4*)DL.linear_gate.w, (const int4*)S.d_norm, S.d_attn_gate);
+        }
+
+        rmsnorm_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(S.d_qr, DL.q_a_norm, HY_Q_RANK, HY_RMS_EPS, S.d_qr);
+        rht256_i8_batch_kernel<<<dim3(HY_Q_RANK / 256, DFLY_QWIDTH), 32, 0, s>>>(HY_Q_RANK, S.d_qr, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<DFLY_QWIDTH>(DL.wq_b, S.d_x_i8, S.d_x_sc, S.d_q, s);
+
+        hy_interleaved_rope_q_batch_kernel<<<dim3(DFLY_NH, DFLY_QWIDTH), 32, 0, s>>>(S.d_q, DFLY_NH, d_pos, HY_ROPE_FULL);
+        hy_kv_norm_rot_store_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(
+            S.d_kv_a, DL.kv_a_norm, M.d_signs, d_pos, 0, 1, HY_ROPE_FULL, S.d_df_kv);
+
+        mla_q_absorb_q8_batch_kernel<DFLY_QWIDTH><<<DFLY_NH, 128, 0, s>>>(
+            DFLY_NH, S.d_q, DL.wkv_b.s0, (const uint32_t*)DL.wkv_b.q, S.d_q_abs);
+        dfly_mla_attn_sink_kernel<<<dim3(DFLY_NH, DFLY_QWIDTH), 256, 0, s>>>(
+            S.d_q_abs, S.d_q, S.kv_caches[tl], S.d_df_kv, DL.attn_sinks, d_pos, S.d_o_lat);
+        mla_v_proj_gate_q8_batch_kernel<DFLY_QWIDTH><<<dim3(DFLY_NH, 4), 256, 0, s>>>(
+            DFLY_NH, S.d_o_lat, DL.wkv_b.s0, DL.wkv_b.q, S.d_attn_gate, S.d_attn_out);
+
+        rht256_i8_batch_kernel<<<dim3((DFLY_NH * HY_V_DIM) / 256, DFLY_QWIDTH), 32, 0, s>>>(
+            DFLY_NH * HY_V_DIM, S.d_attn_out, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<DFLY_QWIDTH>(DL.wo, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
+        rmsnorm_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(S.d_block_out, DL.attn_post_norm, HY_H, HY_RMS_EPS, S.d_block_out);
+        add_vec_batch_kernel<<<(DFLY_QWIDTH * HY_H + 255) / 256, 256, 0, s>>>(S.d_df_h, S.d_block_out, DFLY_QWIDTH * HY_H, S.d_df_h);
+
+        // Dense SwiGLU MLP (9216, pre-norm residual, no post-MLP norm)
+        rmsnorm_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(S.d_df_h, DL.ffn_norm, HY_H, HY_RMS_EPS, S.d_norm);
+        rht256_i8_batch_kernel<<<dim3(HY_H / 256, DFLY_QWIDTH), 32, 0, s>>>(HY_H, S.d_norm, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<DFLY_QWIDTH>(DL.mlp_gate, S.d_x_i8, S.d_x_sc, S.d_df_mlp_g, s);
+        launch_q8_batch<DFLY_QWIDTH>(DL.mlp_up,   S.d_x_i8, S.d_x_sc, S.d_df_mlp_u, s);
+        swiglu_rht256_i8_batch_kernel<<<dim3(DFLY_INTER / 256, DFLY_QWIDTH), 32, 0, s>>>(
+            DFLY_INTER, S.d_df_mlp_g, S.d_df_mlp_u, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<DFLY_QWIDTH>(DL.mlp_down, S.d_x_i8, S.d_x_sc, S.d_block_out, s);
+        add_vec_batch_kernel<<<(DFLY_QWIDTH * HY_H + 255) / 256, 256, 0, s>>>(S.d_df_h, S.d_block_out, DFLY_QWIDTH * HY_H, S.d_df_h);
+    }
+
+    // 4. Final Norm + Batched LM Head (reads target lm_head ONCE for all 7 draft slots!)
+    rmsnorm_batch_kernel<<<DFLY_QWIDTH, 256, 0, s>>>(S.d_df_h, D.final_norm, HY_H, HY_RMS_EPS, S.d_df_h);
+    rht256_i8_batch_kernel<<<dim3(HY_H / 256, DFLY_QWIDTH), 32, 0, s>>>(HY_H, S.d_df_h, M.d_signs, S.d_x_i8, S.d_x_sc);
+    launch_q8_batch_f32<DFLY_QWIDTH>(M.lm_head, S.d_x_i8, S.d_x_sc, S.d_df_base_logits, s);
+
+    // 5. Unrolled 7-Step Low-Rank LogitCorrection + Fused Argmax -> S.d_df_verify_ids[1..7]
+    for (int step = 0; step < DFLY_QWIDTH; ++step) {
+        const int* prev_tok_ptr = S.d_df_verify_ids + step;  // step 0 reads bonus_tok at [0], writes draft_0 at [1], etc.!
+        if (M.embed_qtype == TYPE_Q8) {
+            embed_q8_flat_batch_kernel<<<dim3(HY_H / 256, 1), 32, 0, s>>>(
+                prev_tok_ptr, M.embed_s0, M.embed_q, M.d_signs, S.d_df_prev_emb);
+        } else {
+            embed_bf16_flat_batch_kernel<<<dim3((HY_H + 255) / 256, 1), 256, 0, s>>>(
+                prev_tok_ptr, M.embed_bf16, S.d_df_prev_emb);
+        }
+        // LogitCorrection input order: cat([hidden_norm(df_h[step]), embed_norm(prev_emb)])!
+        rmsnorm_concat2_kernel<<<2, 256, 0, s>>>(
+            S.d_df_h + (size_t)step * HY_H, D.lc_hnorm, S.d_df_prev_emb, D.lc_enorm, S.d_df_cat);
+        rht256_i8_batch_kernel<<<dim3((2 * HY_H) / 256, 1), 32, 0, s>>>(2 * HY_H, S.d_df_cat, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<1>(D.lc_gate, S.d_x_i8, S.d_x_sc, S.d_df_lc_g, s);
+        launch_q8_batch<1>(D.lc_up,   S.d_x_i8, S.d_x_sc, S.d_df_lc_u, s);
+        swiglu_rht256_i8_batch_kernel<<<dim3(DFLY_LC_INTER / 256, 1), 32, 0, s>>>(
+            DFLY_LC_INTER, S.d_df_lc_g, S.d_df_lc_u, M.d_signs, S.d_x_i8, S.d_x_sc);
+        launch_q8_batch<1>(D.lc_down, S.d_x_i8, S.d_x_sc, S.d_df_lc_low, s);
+        dfly_lc_low_quant_kernel<<<1, 16, 0, s>>>(S.d_df_lc_low, D.lc_slot_scale, step, S.d_df_lc_low_i8, S.d_df_lc_low_sc);
+        dfly_lc_add_argmax_stage1_kernel<<<256, 256, 0, s>>>(
+            (int)M.hdr.vocab_size, S.d_df_base_logits + (size_t)step * M.hdr.vocab_size,
+            D.lc_out_q8.s0, D.lc_out_q8.q, (const int4*)S.d_df_lc_low_i8, S.d_df_lc_low_sc,
+            S.d_arg_val, S.d_arg_idx);
+        argmax_stage2_kernel<<<1, 256, 0, s>>>(S.d_arg_val, S.d_arg_idx, 256, S.d_df_verify_ids + step + 1);
     }
 }
 
@@ -2104,6 +2403,7 @@ int main(int argc, char** argv) {
                 "  --top-p <p>     Top-p nucleus sampling (default: 0.95)\n"
                 "  --seed <n>      RNG seed (default: 42)\n"
                 "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q8\n"
+                "  --no-spec       Disable DFly2.1 parallel speculative decoding\n"
                 "  --no-graph      Disable CUDA Graph capture\n",
                 argv[0]);
         return want_help ? 0 : 1;
@@ -2111,7 +2411,7 @@ int main(int argc, char** argv) {
 
     std::string model_path = argv[1];
     std::string prompt = "Write a clean Python implementation of binary_search.";
-    bool use_chat = false, no_think = false, fp16_gate = false, no_graph = false;
+    bool use_chat = false, no_think = false, fp16_gate = false, no_spec = false, no_graph = false;
     int max_gen = 256, max_ctx = 8192;
     float temp = 0.0f, top_p = 0.95f;
     uint32_t seed = 42;
@@ -2127,17 +2427,22 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < argc) top_p = (float)std::atof(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) seed = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (a == "--fp16-gate") fp16_gate = true;
+        else if (a == "--no-spec") no_spec = true;
         else if (a == "--no-graph") no_graph = true;
     }
+
+    bool greedy = (temp <= 1e-5f);
+    bool want_dfly = !no_spec && greedy;
 
     auto shards = Hy41Model::discover_shards(model_path);
     fprintf(stderr, "[hy41] Discovered %zu shard(s)\n", shards.size());
 
     Hy41Model model;
-    model.load(shards, !fp16_gate);
+    model.load(shards, !fp16_gate, want_dfly);
+    bool use_spec = want_dfly && model.dfly.has_dfly;
 
     Hy41State state;
-    state.init(max_ctx, model.hdr.vocab_size);
+    state.init(max_ctx, model.hdr.vocab_size, use_spec);
 
     std::string full_prompt = prompt;
     if (use_chat) {
@@ -2155,41 +2460,55 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    bool greedy = (temp <= 1e-5f);
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
 
-    cudaGraph_t g_pf = nullptr, g_dec = nullptr;
-    cudaGraphExec_t exec_pf = nullptr, exec_dec = nullptr;
+    cudaGraph_t g_pf8 = nullptr, g_pf1 = nullptr, g_dec1 = nullptr, g_spec = nullptr;
+    cudaGraphExec_t exec_pf8 = nullptr, exec_pf1 = nullptr, exec_dec1 = nullptr, exec_spec = nullptr;
     if (!no_graph) {
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        hy41_emit_forward(model, state, false, false, stream);
-        CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf));
-        CUDA_CHECK(cudaGraphInstantiate(&exec_pf, g_pf, 0));
+        hy41_emit_forward_batch<8>(model, state, state.d_batch_ids, state.d_base_pos, false, false, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf8));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_pf8, g_pf8, 0));
 
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        hy41_emit_forward(model, state, true, greedy, stream);
-        CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec));
-        CUDA_CHECK(cudaGraphInstantiate(&exec_dec, g_dec, 0));
+        hy41_emit_forward_batch<1>(model, state, state.d_batch_ids, state.d_base_pos, false, false, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_pf1));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_pf1, g_pf1, 0));
+
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        hy41_emit_forward_batch<1>(model, state, state.d_batch_ids, state.d_base_pos, true, greedy, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g_dec1));
+        CUDA_CHECK(cudaGraphInstantiate(&exec_dec1, g_dec1, 0));
+
+        if (use_spec) {
+            // Single Mega-Graph: DFly2.1 Draft(7) -> Target Verify(8) with ZERO intermediate CPU sync!
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            hy41_emit_dfly_draft(model, state, stream);
+            hy41_emit_forward_batch<8>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g_spec));
+            CUDA_CHECK(cudaGraphInstantiate(&exec_spec, g_spec, 0));
+        }
     }
 
-    auto run_step = [&](int tok_id, int p, bool with_logits) {
-        state.h_tok_pos[0] = tok_id;
-        state.h_tok_pos[1] = p;
-        CUDA_CHECK(cudaMemcpyAsync(state.d_tok_pos, state.h_tok_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
+    auto run_single = [&](int tok_id, int p, bool with_logits) {
+        state.h_batch_ids[0] = tok_id;
+        state.h_base_pos[0] = p;
+        CUDA_CHECK(cudaMemcpyAsync(state.d_batch_ids, state.h_batch_ids, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(state.d_base_pos, state.h_base_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
         if (!no_graph) {
-            CUDA_CHECK(cudaGraphLaunch(with_logits ? exec_dec : exec_pf, stream));
+            CUDA_CHECK(cudaGraphLaunch(with_logits ? exec_dec1 : exec_pf1, stream));
         } else {
-            hy41_emit_forward(model, state, with_logits, with_logits && greedy, stream);
+            hy41_emit_forward_batch<1>(model, state, state.d_batch_ids, state.d_base_pos, with_logits, with_logits && greedy, stream);
         }
     };
 
     std::mt19937 rng(seed);
-    auto fetch_next_tok = [&]() -> int {
+    auto fetch_single_tok = [&]() -> int {
         if (greedy) {
-            CUDA_CHECK(cudaMemcpyAsync(state.h_argmax, state.d_argmax, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(state.h_batch_argmax, state.d_batch_argmax, sizeof(int), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            return state.h_argmax[0];
+            return state.h_batch_argmax[0];
         } else {
             CUDA_CHECK(cudaMemcpyAsync(state.h_logits.data(), state.d_logits,
                                        model.hdr.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -2198,55 +2517,154 @@ int main(int argc, char** argv) {
         }
     };
 
-    // Prefill (use distinct pinned slots per prompt token so all graph launches pipeline race-free!)
-    int* h_pf_tok_pos = nullptr;
-    CUDA_CHECK(cudaHostAlloc(&h_pf_tok_pos, prompt_ids.size() * 2 * sizeof(int), cudaHostAllocDefault));
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        h_pf_tok_pos[2 * i + 0] = prompt_ids[i];
-        h_pf_tok_pos[2 * i + 1] = (int)i;
-    }
+    // Batched Prompt Prefill: chunks of B=8 via exec_pf8, tail via exec_pf1, final token via exec_dec1
     auto t_pf0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        bool with_logits = (i + 1 == prompt_ids.size());
-        CUDA_CHECK(cudaMemcpyAsync(state.d_tok_pos, h_pf_tok_pos + 2 * i, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
-        if (!no_graph) {
-            CUDA_CHECK(cudaGraphLaunch(with_logits ? exec_dec : exec_pf, stream));
-        } else {
-            hy41_emit_forward(model, state, with_logits, with_logits && greedy, stream);
+    size_t pf_n = prompt_ids.size();
+    size_t pf_done = 0;
+    if (pf_n > 1) {
+        size_t bulk = pf_n - 1;
+        size_t n_chunks = bulk / 8;
+        if (n_chunks > 0) {
+            int* h_pf_ids = nullptr;
+            int* h_pf_pos = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&h_pf_ids, n_chunks * 8 * sizeof(int), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_pf_pos, n_chunks * sizeof(int), cudaHostAllocDefault));
+            for (size_t c = 0; c < n_chunks; ++c) {
+                h_pf_pos[c] = (int)(c * 8);
+                for (int j = 0; j < 8; ++j) h_pf_ids[c * 8 + j] = prompt_ids[c * 8 + j];
+                CUDA_CHECK(cudaMemcpyAsync(state.d_batch_ids, h_pf_ids + c * 8, 8 * sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(state.d_base_pos, h_pf_pos + c, sizeof(int), cudaMemcpyHostToDevice, stream));
+                if (!no_graph) CUDA_CHECK(cudaGraphLaunch(exec_pf8, stream));
+                else hy41_emit_forward_batch<8>(model, state, state.d_batch_ids, state.d_base_pos, false, false, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFreeHost(h_pf_ids));
+            CUDA_CHECK(cudaFreeHost(h_pf_pos));
+            pf_done = n_chunks * 8;
+        }
+        if (pf_done < bulk) {
+            size_t tail = bulk - pf_done;
+            int* h_t_ids = nullptr;
+            int* h_t_pos = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&h_t_ids, tail * sizeof(int), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_t_pos, tail * sizeof(int), cudaHostAllocDefault));
+            for (size_t i = 0; i < tail; ++i) {
+                h_t_ids[i] = prompt_ids[pf_done + i];
+                h_t_pos[i] = (int)(pf_done + i);
+                CUDA_CHECK(cudaMemcpyAsync(state.d_batch_ids, h_t_ids + i, sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(state.d_base_pos, h_t_pos + i, sizeof(int), cudaMemcpyHostToDevice, stream));
+                if (!no_graph) CUDA_CHECK(cudaGraphLaunch(exec_pf1, stream));
+                else hy41_emit_forward_batch<1>(model, state, state.d_batch_ids, state.d_base_pos, false, false, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFreeHost(h_t_ids));
+            CUDA_CHECK(cudaFreeHost(h_t_pos));
         }
     }
-    int next_tok = fetch_next_tok();
+    // Last prompt token -> computes logits + S.d_norm[0..HY_H-1] (predecessor hidden state for DFly2.1!)
+    run_single(prompt_ids[pf_n - 1], (int)(pf_n - 1), true);
+    if (use_spec) {
+        CUDA_CHECK(cudaMemcpyAsync(state.d_df_target_h, state.d_norm, HY_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+    }
+    int next_tok = fetch_single_tok();
     double dt_pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-    CUDA_CHECK(cudaFreeHost(h_pf_tok_pos));
 
     int eos_id = (int)model.hdr.eos_token_id;
-    int pos = (int)prompt_ids.size();
+    int pos = (int)pf_n;
+    auto emit_tok = [&](int tid) -> bool {
+        if (tid == eos_id) return false;
+        std::string piece = model.tok.decode_token(tid);
+        fwrite(piece.data(), 1, piece.size(), stdout);
+        fflush(stdout);
+        return true;
+    };
 
     auto t_dec0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
-    for (int step = 0; step < max_gen && pos < max_ctx; ++step) {
-        if (next_tok == eos_id) break;
-        std::string piece = model.tok.decode_token(next_tok);
-        fwrite(piece.data(), 1, piece.size(), stdout);
-        fflush(stdout);
-        gen_cnt++;
+    int spec_steps = 0, spec_accepted_total = 0;
 
-        if (step + 1 >= max_gen || pos + 1 >= max_ctx) break;
-        run_step(next_tok, pos, true);
-        next_tok = fetch_next_tok();
-        pos++;
+    if (use_spec) {
+        // Emit the first token produced by prefill (bonus_tok for position pos)
+        bool alive = (max_gen > 0 && pos < max_ctx && emit_tok(next_tok));
+        if (alive) gen_cnt++;
+
+        while (alive && gen_cnt < max_gen && pos + DFLY_VWIDTH <= max_ctx) {
+            state.h_df_anchor_pos[0] = next_tok;
+            state.h_df_anchor_pos[1] = pos;
+            CUDA_CHECK(cudaMemcpyAsync(state.d_df_anchor_pos, state.h_df_anchor_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
+            if (!no_graph) {
+                CUDA_CHECK(cudaGraphLaunch(exec_spec, stream));
+            } else {
+                hy41_emit_dfly_draft(model, state, stream);
+                hy41_emit_forward_batch<8>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(state.h_df_verify_ids, state.d_df_verify_ids, DFLY_VWIDTH * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(state.h_batch_argmax, state.d_batch_argmax, DFLY_VWIDTH * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            int k = 0;
+            while (k < DFLY_QWIDTH && state.h_batch_argmax[k] == state.h_df_verify_ids[k + 1]) k++;
+            spec_steps++;
+            spec_accepted_total += (k + 1);
+
+            // Emit accepted drafts [0 .. k-1] and exact target next_bonus = h_batch_argmax[k]
+            for (int j = 0; j < k && alive && gen_cnt < max_gen; ++j) {
+                alive = emit_tok(state.h_df_verify_ids[j + 1]);
+                if (alive) gen_cnt++;
+            }
+            next_tok = state.h_batch_argmax[k];
+            if (alive && gen_cnt < max_gen) {
+                alive = emit_tok(next_tok);
+                if (alive) gen_cnt++;
+            }
+            pos += (k + 1);
+            if (alive && gen_cnt < max_gen) {
+                // Save post-final_norm hidden state at slot k (position pos - 1) for the next DFly2.1 draft!
+                CUDA_CHECK(cudaMemcpyAsync(state.d_df_target_h, state.d_norm + (size_t)k * HY_H,
+                                           HY_H * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        // Tail fallback if near max_ctx
+        while (alive && gen_cnt < max_gen && pos < max_ctx) {
+            run_single(next_tok, pos, true);
+            next_tok = fetch_single_tok();
+            pos++;
+            alive = emit_tok(next_tok);
+            if (alive) gen_cnt++;
+        }
+    } else {
+        for (int step = 0; step < max_gen && pos < max_ctx; ++step) {
+            if (!emit_tok(next_tok)) break;
+            gen_cnt++;
+            if (step + 1 >= max_gen || pos + 1 >= max_ctx) break;
+            run_single(next_tok, pos, true);
+            next_tok = fetch_single_tok();
+            pos++;
+        }
     }
     double dt_dec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     printf("\n");
-    fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [%s, gate=%s]\n",
-            prompt_ids.size(), dt_pf, prompt_ids.size() / std::max(dt_pf, 1e-6),
-            gen_cnt, dt_dec, gen_cnt / std::max(dt_dec, 1e-6),
-            no_graph ? "eager" : "graph", fp16_gate ? "fp16" : "q8");
+    if (spec_steps > 0) {
+        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [DFly2.1 avg=%.2f tok/step, %s, gate=%s]\n",
+                pf_n, dt_pf, pf_n / std::max(dt_pf, 1e-6),
+                gen_cnt, dt_dec, gen_cnt / std::max(dt_dec, 1e-6),
+                (double)spec_accepted_total / spec_steps,
+                no_graph ? "eager" : "graph", fp16_gate ? "fp16" : "q8");
+    } else {
+        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [%s, gate=%s]\n",
+                pf_n, dt_pf, pf_n / std::max(dt_pf, 1e-6),
+                gen_cnt, dt_dec, gen_cnt / std::max(dt_dec, 1e-6),
+                no_graph ? "eager" : "graph", fp16_gate ? "fp16" : "q8");
+    }
 
-    if (exec_pf) cudaGraphExecDestroy(exec_pf);
-    if (exec_dec) cudaGraphExecDestroy(exec_dec);
-    if (g_pf) cudaGraphDestroy(g_pf);
-    if (g_dec) cudaGraphDestroy(g_dec);
+    if (exec_pf8) cudaGraphExecDestroy(exec_pf8);
+    if (exec_pf1) cudaGraphExecDestroy(exec_pf1);
+    if (exec_dec1) cudaGraphExecDestroy(exec_dec1);
+    if (exec_spec) cudaGraphExecDestroy(exec_spec);
+    if (g_pf8) cudaGraphDestroy(g_pf8);
+    if (g_pf1) cudaGraphDestroy(g_pf1);
+    if (g_dec1) cudaGraphDestroy(g_dec1);
+    if (g_spec) cudaGraphDestroy(g_spec);
     cudaStreamDestroy(stream);
     return 0;
 }

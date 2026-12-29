@@ -17,10 +17,10 @@ hy41: vortexq_hy41
 spark:
 	$(NVCC) -O3 -use_fast_math -gencode arch=compute_121,code=sm_121 -std=c++17 vortexq_qwen4.cu -o vortexq_qwen4_spark -lcuda -lnvidia-ml
 
-hy41_spark:
+hy41_spark: vortexq_hy41.cu vortexq_hy41_dfly.cuh qwen_pretok.h
 	$(NVCC) -O3 -use_fast_math -gencode arch=compute_121,code=sm_121 -std=c++17 vortexq_hy41.cu -o vortexq_hy41_spark
 
-vortexq_hy41: vortexq_hy41.cu qwen_pretok.h
+vortexq_hy41: vortexq_hy41.cu vortexq_hy41_dfly.cuh qwen_pretok.h
 	$(NVCC) $(NVCC_FLAGS) vortexq_hy41.cu -o $@
 
 vortexq: vortexq.cu
