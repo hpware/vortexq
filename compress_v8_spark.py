@@ -343,6 +343,14 @@ SPARK_PROFILES = {
         "gu": [(TYPE_Q8, 32), (vxq.TYPE_VQ6, 144), (vxq.TYPE_VQ4, 80)],
         "dn": [(TYPE_Q8, 64), (vxq.TYPE_VQ6, 128), (vxq.TYPE_VQ4, 64)],
     },
+    "q8": {
+        "file": "Qwen4-35B-A3B-v8-spark-q8.vxq",
+        "embed": TYPE_BF16,
+        "lm_head": TYPE_Q8,
+        "dense": TYPE_Q8,
+        "gu": [(TYPE_Q8, 256)],
+        "dn": [(TYPE_Q8, 256)],
+    },
     "40gb": {
         "file": "Qwen4-35B-A3B-v8-spark-40gb.vxq",
         "embed": TYPE_BF16,
@@ -507,7 +515,8 @@ def main():
     ap.add_argument("--model", default="Qwen/Qwen4-35B-A3B", help="HF model ID or local path")
     ap.add_argument("--out-dir", default="./models", help="Output directory for .vxq files")
     ap.add_argument("--calib-path", default="", help="Optional path to save/load calibration .pt")
-    ap.add_argument("--profiles", default="24gb,40gb,64gb", help="Comma-separated profiles: 9gb,15gb,24gb,40gb,64gb")
+    ap.add_argument("--profiles", default="24gb,40gb,64gb", help="Comma-separated profiles: 9gb,15gb,24gb,q8,40gb,64gb")
+    ap.add_argument("--skip-calib", action="store_true", help="Skip full BF16 forward calibration (use router-norm salience + fused CUDA VQ)")
     ap.add_argument("--hf-repo", default="", help="Optional HuggingFace repo ID to upload each finished .vxq")
     ap.add_argument("--delete-after-upload", action="store_true", help="Delete local .vxq after successful HF upload")
     ap.add_argument("--seed", type=int, default=20260405)
@@ -517,6 +526,14 @@ def main():
     for p in profiles:
         if p not in SPARK_PROFILES:
             raise SystemExit(f"Unknown profile '{p}'. Choose from: {list(SPARK_PROFILES)}")
+
+    remote_files: set[str] = set()
+    if args.hf_repo:
+        from huggingface_hub import HfApi
+        api = HfApi()
+        api.create_repo(args.hf_repo, repo_type="model", exist_ok=True)
+        remote_files = set(api.list_repo_files(args.hf_repo, repo_type="model"))
+        print(f"[v8-spark] Verified HF repo: {args.hf_repo} ({len(remote_files)} existing files)", flush=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -543,7 +560,8 @@ def main():
     h256 = vxq.hadamard_matrix_256(dev)
     h128 = vxq.hadamard_matrix_128(dev)
 
-    calib = calibrate(local_dir, calib_path, signs, h256, dev)
+    need_calib = not args.skip_calib and any(p != "q8" for p in profiles)
+    calib = calibrate(local_dir, calib_path, signs, h256, dev) if need_calib else None
 
     raw_cfg = json.loads((local_dir / "config.json").read_text())
     tc = raw_cfg.get("text_config", raw_cfg)
@@ -581,22 +599,43 @@ def main():
         s4.append((wg / sc).reshape(-1, 4)[torch.randint(0, wg.numel() // 4, (163_840,), generator=rng, device=dev)])
         s8.append((wg / sc).reshape(-1, 8)[torch.randint(0, wg.numel() // 8, (163_840,), generator=rng, device=dev)])
         del dn, wr, wg, sc
-    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev))
-    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev))
+    cb4 = vxq.train_gaussian_4d_codebook(seed=20261207, device=str(dev)).contiguous()
+    cb8 = vxq.train_gaussian_8d_sym_codebook(seed=20261207, device=str(dev)).contiguous()
+    cb8_n2 = cb8.pow(2).sum(dim=-1).contiguous()
     del s4, s8
     torch.cuda.empty_cache()
 
     h8_signs = vxq.hadamard_sym16(dev)
     all_cb8 = (cb8.unsqueeze(1) * h8_signs.unsqueeze(0)).reshape(4096, 8)
     all_cb8_n2 = all_cb8.pow(2).sum(dim=-1)
-    cb4_n2 = cb4.pow(2).sum(dim=-1)
+    cb4_n2 = cb4.pow(2).sum(dim=-1).contiguous()
     cb4_t = cb4.t().contiguous()
 
+    fast_mod = None
+    if dev.type == "cuda" and calib is None:
+        try:
+            import vq_fast_cuda
+            print("[v8-spark] Compiling fused WHT-8 VQ CUDA kernels...", flush=True)
+            fast_mod = vq_fast_cuda.get_module()
+            print("[v8-spark] Fused CUDA kernels ready!", flush=True)
+        except Exception as exc:
+            print(f"[v8-spark] Note: vq_fast_cuda unavailable ({exc}); using PyTorch GPU path", flush=True)
+
     tok_blob = vxq.pack_tokenizer_blob(local_dir)
-    exp_mass_np = calib["exp_mass"].numpy()
-    H_attn = calib["H_attn"]
-    H_moe = calib["H_moe"]
-    H_lm = calib["H_lm"]
+    if calib is not None:
+        exp_mass_np = calib["exp_mass"].numpy()
+        H_attn = calib["H_attn"]
+        H_moe = calib["H_moe"]
+        H_lm = calib["H_lm"]
+    else:
+        print("[v8-spark] Computing router-norm salience across layers (no BF16 calib pass)...", flush=True)
+        exp_mass_np = np.zeros((num_layers, num_experts), dtype=np.float32)
+        for li in range(num_layers):
+            gw = get_t(f"model.language_model.layers.{li}.mlp.gate.weight").float()
+            exp_mass_np[li] = gw.norm(dim=-1).numpy()
+        H_attn = [None] * num_layers
+        H_moe = [None] * num_layers
+        H_lm = None
 
     def compress_any(W: torch.Tensor, mode: int, hessian=None, rotate: bool = True) -> tuple[bytes, float]:
         Wf = W.reshape(-1, W.shape[-1]).to(dev, dtype=torch.float32)
@@ -626,6 +665,9 @@ def main():
     for prof_name in profiles:
         pt0 = time.time()
         spec = SPARK_PROFILES[prof_name]
+        if args.hf_repo and spec["file"] in remote_files:
+            print(f"[v8-spark] Skipping '{prof_name}' ({spec['file']}) — already on {args.hf_repo}!", flush=True)
+            continue
         out_path = out_dir / spec["file"]
         gu_plan = build_gemq_plan(exp_mass_np, layer_types, spec["gu"])
         dn_plan = build_gemq_plan(exp_mass_np, layer_types, spec["dn"])
@@ -688,7 +730,8 @@ def main():
                 for c0 in range(0, len(e_ids), 32):
                     sub_ids = e_ids[c0 : c0 + 32]
                     sub_slices, qt_stored, snr = compress_experts_batched(
-                        W_exp[sub_ids], qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256, h_inv_chol
+                        W_exp[sub_ids], qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256, h_inv_chol,
+                        cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
                     )
                     snrs.append(snr)
                     for k_i, eid in enumerate(sub_ids):

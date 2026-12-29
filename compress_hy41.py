@@ -70,6 +70,22 @@ HY41_PROFILES = {
         "gu": [(vxq.TYPE_VQ4, 192), (vxq.TYPE_VQ2, 320)],
         "dn": [(vxq.TYPE_VQ4, 256), (vxq.TYPE_VQ2, 256)],
     },
+    "80gb": {
+        "file": "Hy4.1-flash-v8-spark-80gb.vxq",
+        "embed": TYPE_BF16,
+        "lm_head": TYPE_Q8,
+        "dense": TYPE_Q8,
+        "gu": [(vxq.TYPE_VQ4, 512)],
+        "dn": [(vxq.TYPE_VQ4, 512)],
+    },
+    "q8": {
+        "file": "Hy4.1-flash-v8-q8.vxq",
+        "embed": TYPE_BF16,
+        "lm_head": TYPE_Q8,
+        "dense": TYPE_Q8,
+        "gu": [(TYPE_Q8, 512)],
+        "dn": [(TYPE_Q8, 512)],
+    },
 }
 
 
@@ -244,6 +260,7 @@ def main():
     ap = argparse.ArgumentParser(description="Shard-streaming VortexQ v8 compressor for Tencent Hy4.1-flash")
     ap.add_argument("--model", default="tencent/Hy4.1-flash")
     ap.add_argument("--profile", default="56gb", choices=list(HY41_PROFILES))
+    ap.add_argument("--profiles", default="", help="Comma-separated profiles to build in ONE download pass (e.g. q8,80gb,72gb,42gb)")
     ap.add_argument("--out-dir", default="./models")
     ap.add_argument("--cache-dir", default="/tmp/hy41_shards")
     ap.add_argument("--stream-delete", action="store_true", help="Delete each expert shard right after compressing its layer")
@@ -256,6 +273,11 @@ def main():
     ap.add_argument("--seed", type=int, default=20260405)
     args = ap.parse_args()
 
+    profile_list = [p.strip() for p in args.profiles.split(",") if p.strip()] if args.profiles else [args.profile]
+    for p in profile_list:
+        if p not in HY41_PROFILES:
+            raise SystemExit(f"Unknown profile '{p}'. Choose from: {list(HY41_PROFILES)}")
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     remote_files: set[str] = set()
@@ -267,8 +289,7 @@ def main():
         print(f"[hy41] Verified HF repo: {args.hf_repo} ({len(remote_files)} existing files)", flush=True)
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    spec = HY41_PROFILES[args.profile]
-    print(f"[hy41] Device: {dev} | Profile: {args.profile} | Model: {args.model}", flush=True)
+    print(f"[hy41] Device: {dev} | Profiles: {profile_list} | Model: {args.model}", flush=True)
 
     streamer = Hy41ShardStreamer(args.model, args.cache_dir, stream_delete=args.stream_delete)
     tc = streamer.config.get("text_config", streamer.config)
@@ -326,14 +347,14 @@ def main():
     shard_layers = args.shard_layers if args.shard_layers > 0 else num_layers
     shard_ranges = [(s, min(num_layers, s + shard_layers)) for s in range(0, num_layers, shard_layers)]
     num_shards = len(shard_ranges)
-    base_stem = spec["file"][:-4] if spec["file"].endswith(".vxq") else spec["file"]
 
-    def shard_filename(si: int) -> str:
+    def shard_filename(prof_name: str, si: int) -> str:
+        fbase = HY41_PROFILES[prof_name]["file"]
         if num_shards == 1:
-            return spec["file"]
-        return f"{base_stem}.shard-{si+1:02d}-of-{num_shards:02d}.vxq"
+            return fbase
+        stem = fbase[:-4] if fbase.endswith(".vxq") else fbase
+        return f"{stem}.shard-{si+1:02d}-of-{num_shards:02d}.vxq"
 
-    dm = spec["dense"]
     bs = max(1, args.batch_size)
     prefetch_pool = ThreadPoolExecutor(max_workers=1)
 
@@ -350,61 +371,80 @@ def main():
         elif k.startswith("model.dfly_layers."):
             dfly_keys.append(k)
 
+    def encode_lin(W_f32: torch.Tensor, mode: int, rotate: bool = True) -> tuple[int, int, int, bytes, float]:
+        M, K = W_f32.shape
+        if K % 128 != 0 or M < 16:
+            arr = np.ascontiguousarray(W_f32.to(torch.float16).cpu().numpy(), dtype=np.float16)
+            return vxq.TYPE_FP16, M, K, arr.tobytes(), 60.0
+        if mode == TYPE_BF16:
+            buf, snr = pack_bf16_matrix(W_f32, signs, h256, rotate=rotate, h128=h128)
+        elif mode == TYPE_Q8:
+            buf, snr = quantize_q8_rotated(W_f32, signs, h256, h128=h128)
+        else:
+            buf, snr = vxq.compress_matrix(W_f32, mode, cb4, cb8, signs, h256)
+        return mode, M, K, buf, snr
+
+    def encode_raw_tensor(src_name: str, dm: int) -> tuple[int, int, int, bytes]:
+        t = streamer.get_tensor(src_name, "cpu")
+        if t.dtype in (torch.int32, torch.int64):
+            arr = np.ascontiguousarray(t.to(torch.int32).numpy(), dtype=np.int32)
+            return vxq.TYPE_FP32, 1, arr.size, arr.tobytes()
+        if t.dtype == torch.float32 or t.ndim == 1:
+            arr = np.ascontiguousarray(t.float().numpy(), dtype=np.float32)
+            rows = t.shape[0] if t.ndim >= 2 else 1
+            return vxq.TYPE_FP32, rows, arr.size // rows, arr.tobytes()
+        if t.ndim == 2 and t.shape[0] >= 128 and t.shape[1] % 256 == 0 and not src_name.endswith("gate.weight"):
+            wf = t.to(dev, dtype=torch.float32)
+            qtype, M, K, buf, _ = encode_lin(wf, dm)
+            del wf
+            return qtype, M, K, buf
+        arr = np.ascontiguousarray(t.to(torch.float16).numpy(), dtype=np.float16)
+        rows = t.shape[0] if t.ndim >= 2 else 1
+        return vxq.TYPE_FP16, rows, arr.size // rows, arr.tobytes()
+
+    def pack_mixed_blob(slices: list[bytes | None], qtypes: list[int]) -> bytes:
+        buf = bytearray(num_experts * 16)
+        for e in range(num_experts):
+            pad = (64 - (len(buf) % 64)) % 64
+            if pad:
+                buf.extend(b"\x00" * pad)
+            off = len(buf)
+            struct.pack_into("<QII", buf, e * 16, off, qtypes[e], 0)
+            buf.extend(slices[e])
+        return bytes(buf)
+
     for si, (l_start, l_end) in enumerate(shard_ranges):
-        fname = shard_filename(si)
-        if args.hf_repo and fname in remote_files:
-            print(f"[hy41] Skipping shard {si+1}/{num_shards} ({fname}) — already on {args.hf_repo}!", flush=True)
+        active_profs = [p for p in profile_list if not (args.hf_repo and shard_filename(p, si) in remote_files)]
+        if not active_profs:
+            print(f"[hy41] Skipping shard {si+1}/{num_shards} — all profiles already on {args.hf_repo}!", flush=True)
             continue
 
-        sh_path = out_dir / fname
         st0 = time.time()
-        print(f"\n[hy41] === Shard {si+1}/{num_shards}: layers {l_start}..{l_end-1} -> {sh_path} ===", flush=True)
-        writer = vxq.VXQWriter(sh_path, cfg_dict, cb4_fp16, cb8_fp16, signs_np, tok_blob)
+        print(f"\n[hy41] === Shard {si+1}/{num_shards}: layers {l_start}..{l_end-1} | profiles={active_profs} ===", flush=True)
+        writers: dict[str, vxq.VXQWriter] = {}
+        sh_paths: dict[str, Path] = {}
+        for p in active_profs:
+            sp = out_dir / shard_filename(p, si)
+            sh_paths[p] = sp
+            writers[p] = vxq.VXQWriter(sp, cfg_dict, cb4_fp16, cb8_fp16, signs_np, tok_blob)
 
-        def write_lin(out_name: str, W_f32: torch.Tensor, mode: int, rotate: bool = True) -> float:
-            M, K = W_f32.shape
-            if K % 128 != 0 or M < 16:
-                arr = np.ascontiguousarray(W_f32.to(torch.float16).cpu().numpy(), dtype=np.float16)
-                writer.add_tensor(out_name, vxq.TYPE_FP16, M, K, arr.tobytes())
-                return 60.0
-            if mode == TYPE_BF16:
-                buf, snr = pack_bf16_matrix(W_f32, signs, h256, rotate=rotate, h128=h128)
-            elif mode == TYPE_Q8:
-                buf, snr = quantize_q8_rotated(W_f32, signs, h256, h128=h128)
-            else:
-                buf, snr = vxq.compress_matrix(W_f32, mode, cb4, cb8, signs, h256)
-            writer.add_tensor(out_name, mode, M, K, buf)
-            return snr
-
-        def write_raw_tensor(out_name: str, src_name: str):
-            t = streamer.get_tensor(src_name, "cpu")
-            if t.dtype in (torch.int32, torch.int64):
-                arr = np.ascontiguousarray(t.to(torch.int32).numpy(), dtype=np.int32)
-                writer.add_tensor(out_name, vxq.TYPE_FP32, 1, arr.size, arr.tobytes())
-            elif t.dtype == torch.float32 or t.ndim == 1:
-                arr = np.ascontiguousarray(t.float().numpy(), dtype=np.float32)
-                rows = t.shape[0] if t.ndim >= 2 else 1
-                writer.add_tensor(out_name, vxq.TYPE_FP32, rows, arr.size // rows, arr.tobytes())
-            elif t.ndim == 2 and t.shape[0] >= 128 and t.shape[1] % 256 == 0 and not src_name.endswith("gate.weight"):
-                wf = t.to(dev, dtype=torch.float32)
-                write_lin(out_name, wf, dm)
-                del wf
-            else:
-                arr = np.ascontiguousarray(t.to(torch.float16).numpy(), dtype=np.float16)
-                rows = t.shape[0] if t.ndim >= 2 else 1
-                writer.add_tensor(out_name, vxq.TYPE_FP16, rows, arr.size // rows, arr.tobytes())
-
-        # Shard 0: embed_tokens
+        # Shard 0: embed_tokens (encoded once per distinct embed mode across active_profs)
         if si == 0:
             t0 = time.time()
             pf0 = prefetch_pool.submit(streamer.prefetch_layer, 0)
             emb_w = streamer.get_tensor("model.embed_tokens.weight", dev).float()
-            emb_snr = write_lin("embed_tokens", emb_w, spec["embed"], rotate=(spec["embed"] != TYPE_BF16))
-            del emb_w
+            emb_cache: dict[int, tuple[int, int, int, bytes, float]] = {}
+            for p in active_profs:
+                em = HY41_PROFILES[p]["embed"]
+                if em not in emb_cache:
+                    emb_cache[em] = encode_lin(emb_w, em, rotate=(em != TYPE_BF16))
+                qt, M, K, buf, snr = emb_cache[em]
+                writers[p].add_tensor("embed_tokens", qt, M, K, buf)
+            del emb_w, emb_cache
             pf0.result()
-            print(f"[hy41] embed_tokens({emb_snr:.2f}dB) in {time.time()-t0:.1f}s", flush=True)
+            print(f"[hy41] embed_tokens done in {time.time()-t0:.1f}s", flush=True)
 
-        # Layers in this shard
+        # Layers in this shard (ONE BF16 download pass shared across all active profiles!)
         for li in range(l_start, l_end):
             lt0 = time.time()
             streamer.prefetch_layer(li)
@@ -416,18 +456,23 @@ def main():
                              "model.hc_head.hc_head_fn", "model.hc_head.hc_head_scale"] + dfly_keys
                 next_pf = prefetch_pool.submit(streamer.prefetch_keys, tail_keys)
 
-            # Non-expert tensors in layer li
+            # Non-expert tensors in layer li (encoded once per distinct dense mode!)
             for src_k in layer_keys[li]:
                 if ".mlp.experts." in src_k:
                     continue
                 short_name = f"L{li}." + src_k.split(f"model.layers.{li}.", 1)[1]
-                write_raw_tensor(short_name, src_k)
+                raw_cache: dict[int, tuple[int, int, int, bytes]] = {}
+                for p in active_profs:
+                    dm = HY41_PROFILES[p]["dense"]
+                    if dm not in raw_cache:
+                        raw_cache[dm] = encode_raw_tensor(src_k, dm)
+                    qt, M, K, buf = raw_cache[dm]
+                    writers[p].add_tensor(short_name, qt, M, K, buf)
 
-            # Routed MoE experts (layers 1..41)
+            # Routed MoE experts (layers 1..41) — reuse compressed expert slices across profiles!
             gu_k = f"model.layers.{li}.mlp.experts.gate_up_proj"
             dn_k = f"model.layers.{li}.mlp.experts.down_proj"
-            gu_gb, dn_gb = 0.0, 0.0
-            gu_snrs, dn_snrs = [], []
+            layer_stats = []
 
             if streamer.has_tensor(gu_k) and streamer.has_tensor(dn_k):
                 gate_w = streamer.get_tensor(f"model.layers.{li}.mlp.gate.weight", "cpu").float()
@@ -436,118 +481,104 @@ def main():
                 if streamer.has_tensor(bias_k):
                     b = streamer.get_tensor(bias_k, "cpu").float().numpy()
                     salience = salience * (1.0 / (1.0 + np.exp(-np.clip(b, -10.0, 10.0))))
-                gu_plan = assign_layer_plan(salience, spec["gu"])
-                dn_plan = assign_layer_plan(salience, spec["dn"])
 
-                def pack_mixed_blob(slices: list[bytes | None], qtypes: list[int]) -> bytes:
-                    buf = bytearray(num_experts * 16)
-                    for e in range(num_experts):
-                        pad = (64 - (len(buf) % 64)) % 64
-                        if pad:
-                            buf.extend(b"\x00" * pad)
-                        off = len(buf)
-                        struct.pack_into("<QII", buf, e * 16, off, qtypes[e], 0)
-                        buf.extend(slices[e])
-                    return bytes(buf)
+                def compress_moe_tensor_multi(tensor_key: str, short_tag: str, plan_field: str):
+                    sl = streamer.get_slice(tensor_key)
+                    M_e, K_e = sl.get_shape()[1], sl.get_shape()[2]
+                    plans = {p: assign_layer_plan(salience, HY41_PROFILES[p][plan_field]) for p in active_profs}
+                    # Collect the union of expert IDs needed at each qtype across all active profiles
+                    needed: dict[int, list[int]] = {}
+                    for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
+                        e_set = sorted({int(e) for p in active_profs for e in np.where(plans[p] == qt_base)[0]})
+                        if e_set:
+                            needed[qt_base] = e_set
+                    # Compress each unique (qt_base, expert_id) ONCE!
+                    cache_slices: dict[int, dict[int, bytes]] = {}
+                    cache_qtype: dict[int, int] = {}
+                    for qt_base, ids in needed.items():
+                        cache_slices[qt_base] = {}
+                        for c0 in range(0, len(ids), bs):
+                            sub = ids[c0 : c0 + bs]
+                            w_b = torch.stack([sl[int(eid)] for eid in sub], dim=0).to(dev, dtype=torch.float32)
+                            sub_sl, qt_st, _snr = compress_experts_batched(
+                                w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256,
+                                cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
+                            )
+                            del w_b
+                            cache_qtype[qt_base] = qt_st
+                            for k_i, eid in enumerate(sub):
+                                cache_slices[qt_base][int(eid)] = sub_sl[k_i]
+                    del sl
+                    for p in active_profs:
+                        pl = plans[p]
+                        p_slices = [cache_slices[int(pl[e])][e] for e in range(num_experts)]
+                        p_qtypes = [cache_qtype[int(pl[e])] for e in range(num_experts)]
+                        blob = pack_mixed_blob(p_slices, p_qtypes)
+                        del p_slices
+                        writers[p].add_tensor(f"L{li}.{short_tag}", vxq.TYPE_MOE_MIXED, num_experts * M_e, K_e, blob)
+                        if p == active_profs[0]:
+                            layer_stats.append(f"{short_tag}({p})={len(blob)/1e9:.2f}GB")
+                        del blob
+                    del cache_slices
+                    torch.cuda.empty_cache()
 
-                # 1) gate_up_proj [512, 3072, 1536] BF16 -> TYPE_MOE_MIXED (zero 4.5GB RAM spike via get_slice)
-                gu_sl = streamer.get_slice(gu_k)
-                M_gu, K_gu = gu_sl.get_shape()[1], gu_sl.get_shape()[2]
-                gu_slices: list[bytes | None] = [None] * num_experts
-                gu_qtypes = [0] * num_experts
-                for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
-                    ids = np.where(gu_plan == qt_base)[0]
-                    for c0 in range(0, len(ids), bs):
-                        sub = ids[c0 : c0 + bs]
-                        w_b = torch.stack([gu_sl[int(eid)] for eid in sub], dim=0).to(dev, dtype=torch.float32)
-                        sub_sl, qt_st, snr = compress_experts_batched(
-                            w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256,
-                            cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
-                        )
-                        del w_b
-                        gu_snrs.append(snr)
-                        for k_i, eid in enumerate(sub):
-                            gu_slices[int(eid)] = sub_sl[k_i]
-                            gu_qtypes[int(eid)] = qt_st
-                del gu_sl
-                gu_blob = pack_mixed_blob(gu_slices, gu_qtypes)
-                del gu_slices
-                gu_gb = len(gu_blob) / 1e9
-                writer.add_tensor(f"L{li}.moe.gu", vxq.TYPE_MOE_MIXED, num_experts * M_gu, K_gu, gu_blob)
-                del gu_blob
-                torch.cuda.empty_cache()
-
-                # 2) down_proj [512, 1536, 1536] BF16 -> TYPE_MOE_MIXED
-                dn_sl = streamer.get_slice(dn_k)
-                M_dn, K_dn = dn_sl.get_shape()[1], dn_sl.get_shape()[2]
-                dn_slices: list[bytes | None] = [None] * num_experts
-                dn_qtypes = [0] * num_experts
-                for qt_base in (TYPE_BF16, TYPE_Q8, vxq.TYPE_VQ6, vxq.TYPE_VQ4, vxq.TYPE_VQ2, vxq.TYPE_VQ15):
-                    ids = np.where(dn_plan == qt_base)[0]
-                    for c0 in range(0, len(ids), bs):
-                        sub = ids[c0 : c0 + bs]
-                        w_b = torch.stack([dn_sl[int(eid)] for eid in sub], dim=0).to(dev, dtype=torch.float32)
-                        sub_sl, qt_st, snr = compress_experts_batched(
-                            w_b, qt_base, cb4, cb4_t, cb4_n2, all_cb8, all_cb8_n2, signs, h256,
-                            cb8_base=cb8, cb8_base_n2=cb8_n2, fast_mod=fast_mod,
-                        )
-                        del w_b
-                        dn_snrs.append(snr)
-                        for k_i, eid in enumerate(sub):
-                            dn_slices[int(eid)] = sub_sl[k_i]
-                            dn_qtypes[int(eid)] = qt_st
-                del dn_sl
-                dn_blob = pack_mixed_blob(dn_slices, dn_qtypes)
-                del dn_slices
-                dn_gb = len(dn_blob) / 1e9
-                writer.add_tensor(f"L{li}.moe.dn", vxq.TYPE_MOE_MIXED, num_experts * M_dn, K_dn, dn_blob)
-                del dn_blob
-                torch.cuda.empty_cache()
+                compress_moe_tensor_multi(gu_k, "moe.gu", "gu")
+                compress_moe_tensor_multi(dn_k, "moe.dn", "dn")
 
             if next_pf is not None:
                 next_pf.result()
             streamer.release_layer_expert_shards(li)
-            if gu_snrs:
-                print(
-                    f"[hy41] Layer {li+1}/{num_layers} ({time.time()-lt0:.1f}s) | gu={gu_gb:.2f}GB ({np.mean(gu_snrs):.1f}dB) | dn={dn_gb:.2f}GB ({np.mean(dn_snrs):.1f}dB)",
-                    flush=True,
-                )
-            else:
-                print(f"[hy41] Layer {li+1}/{num_layers} (dense) done in {time.time()-lt0:.1f}s", flush=True)
+            print(f"[hy41] Layer {li+1}/{num_layers} ({time.time()-lt0:.1f}s) | {' | '.join(layer_stats) if layer_stats else 'dense'}", flush=True)
 
         # Last shard: final norm, hc_head, lm_head, and DFly2.1 drafter
         if si == num_shards - 1:
             th0 = time.time()
             for top_k in ("model.norm.weight", "model.hc_head.hc_head_base", "model.hc_head.hc_head_fn", "model.hc_head.hc_head_scale"):
                 if streamer.has_tensor(top_k):
-                    write_raw_tensor(top_k.replace("model.", ""), top_k)
+                    qt, M, K, buf = encode_raw_tensor(top_k, TYPE_Q8)
+                    for p in active_profs:
+                        writers[p].add_tensor(top_k.replace("model.", ""), qt, M, K, buf)
             head_w = streamer.get_tensor("lm_head.weight", dev).float()
-            head_snr = write_lin("lm_head", head_w, spec["lm_head"])
-            del head_w
+            head_cache: dict[int, tuple[int, int, int, bytes, float]] = {}
+            for p in active_profs:
+                lm = HY41_PROFILES[p]["lm_head"]
+                if lm not in head_cache:
+                    head_cache[lm] = encode_lin(head_w, lm)
+                qt, M, K, buf, _ = head_cache[lm]
+                writers[p].add_tensor("lm_head", qt, M, K, buf)
+            del head_w, head_cache
             for dk in dfly_keys:
-                write_raw_tensor(dk.replace("model.", ""), dk)
-            print(f"[hy41] lm_head({head_snr:.2f}dB) + {len(dfly_keys)} DFly2.1 tensors in {time.time()-th0:.1f}s", flush=True)
+                raw_cache: dict[int, tuple[int, int, int, bytes]] = {}
+                for p in active_profs:
+                    dm = HY41_PROFILES[p]["dense"]
+                    if dm not in raw_cache:
+                        raw_cache[dm] = encode_raw_tensor(dk, dm)
+                    qt, M, K, buf = raw_cache[dm]
+                    writers[p].add_tensor(dk.replace("model.", ""), qt, M, K, buf)
+            print(f"[hy41] lm_head + {len(dfly_keys)} DFly2.1 tensors done in {time.time()-th0:.1f}s", flush=True)
 
-        writer.finish()
-        sz_gib = sh_path.stat().st_size / (1024 ** 3)
-        print(f"[hy41] Finished shard {si+1}/{num_shards} ({fname}) -> {sz_gib:.2f} GiB in {time.time()-st0:.1f}s", flush=True)
-
-        if args.hf_repo:
-            from huggingface_hub import HfApi
-            ut0 = time.time()
-            print(f"[hy41] Uploading {fname} ({sz_gib:.2f} GiB) -> {args.hf_repo}...", flush=True)
-            HfApi().upload_file(
-                path_or_fileobj=str(sh_path),
-                path_in_repo=fname,
-                repo_id=args.hf_repo,
-                repo_type="model",
-                commit_message=f"Add Tencent Hy4.1-flash VortexQ v8 {args.profile} shard {si+1}/{num_shards} (L{l_start}-L{l_end-1}, {sz_gib:.2f} GiB)",
-            )
-            remote_files.add(fname)
-            print(f"[hy41] Uploaded {fname} in {time.time()-ut0:.1f}s!", flush=True)
-            if args.delete_after_upload:
-                sh_path.unlink()
-                print(f"[hy41] Deleted local {fname} to save disk", flush=True)
+        for p in active_profs:
+            writers[p].finish()
+            sp = sh_paths[p]
+            fname = sp.name
+            sz_gib = sp.stat().st_size / (1024 ** 3)
+            print(f"[hy41] Finished [{p}] shard {si+1}/{num_shards} ({fname}) -> {sz_gib:.2f} GiB in {time.time()-st0:.1f}s", flush=True)
+            if args.hf_repo:
+                from huggingface_hub import HfApi
+                ut0 = time.time()
+                print(f"[hy41] Uploading {fname} ({sz_gib:.2f} GiB) -> {args.hf_repo}...", flush=True)
+                HfApi().upload_file(
+                    path_or_fileobj=str(sp),
+                    path_in_repo=fname,
+                    repo_id=args.hf_repo,
+                    repo_type="model",
+                    commit_message=f"Add Tencent Hy4.1-flash VortexQ v8 {p} shard {si+1}/{num_shards} (L{l_start}-L{l_end-1}, {sz_gib:.2f} GiB)",
+                )
+                remote_files.add(fname)
+                print(f"[hy41] Uploaded {fname} in {time.time()-ut0:.1f}s!", flush=True)
+                if args.delete_after_upload:
+                    sp.unlink()
+                    print(f"[hy41] Deleted local {fname} to save disk", flush=True)
 
     prefetch_pool.shutdown(wait=True)
 
