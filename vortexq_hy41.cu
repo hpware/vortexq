@@ -2209,7 +2209,7 @@ struct Hy41State {
             CUDA_CHECK(cudaMemset(kv_caches[li], 0, bytes));
             kv_total_bytes += bytes;
         }
-        fprintf(stderr, "[hy41] KV cache allocated for ctx=%d -> %.1f MiB (31 SWA@%d + 11 Full@%d)\n",
+        fprintf(stderr, "[hy41] KV cache allocated for ctx=%d -> %.1f MiB (30 SWA@%d + 12 Full@%d)\n",
                 max_ctx, kv_total_bytes / (1024.0 * 1024.0), HY_SWA_CAP, max_ctx);
     }
 
@@ -2745,6 +2745,8 @@ int main(int argc, char** argv) {
     auto t_dec0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
     int spec_steps = 0, spec_accepted_total = 0;
+    int slot_accepts[DFLY_QWIDTH] = {};
+    int slot_matches[DFLY_QWIDTH] = {};
     double prof_dfly_ms = 0.0, prof_ver_ms = 0.0;
     cudaEvent_t ev_p0 = nullptr, ev_p1 = nullptr, ev_p2 = nullptr;
     if (profile) {
@@ -2790,6 +2792,10 @@ int main(int argc, char** argv) {
 
             int k = 0;
             while (k < draft_k && state.h_batch_argmax[k] == state.h_df_verify_ids[k + 1]) k++;
+            for (int j = 0; j < draft_k; ++j) {
+                if (j < k) slot_accepts[j]++;
+                if (state.h_batch_argmax[j] == state.h_df_verify_ids[j + 1]) slot_matches[j]++;
+            }
             spec_steps++;
             spec_accepted_total += (k + 1);
 
@@ -2846,6 +2852,11 @@ int main(int argc, char** argv) {
             double avg_uniq = (double)h_uniq_sum / ((double)spec_steps * (HY_LAYERS - 1));
             fprintf(stderr, "[profile] dfly=%.2fms | verify(B=%d)=%.2fms | step=%.2fms | avg_uniq_experts=%.1f / %d\n",
                     avg_dfly, verify_w, avg_ver, avg_dfly + avg_ver, avg_uniq, verify_w * HY_TOPK);
+            fprintf(stderr, "[profile] slot_prefix_acc:");
+            for (int j = 0; j < draft_k; ++j) fprintf(stderr, " s%d=%.0f%%", j, 100.0 * slot_accepts[j] / spec_steps);
+            fprintf(stderr, " | slot_exact_match:");
+            for (int j = 0; j < draft_k; ++j) fprintf(stderr, " s%d=%.0f%%", j, 100.0 * slot_matches[j] / spec_steps);
+            fprintf(stderr, "\n");
         }
     } else {
         fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [%s, dense=%s, gate=%s]\n",
