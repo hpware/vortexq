@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -215,7 +217,7 @@ public:
         merges.reserve(num_merges * 2);
         for (uint32_t r = 0; r < num_merges; ++r) {
             uint32_t a, b, ab;
-            memcpy(&a, ptr, 4); memcpy(&b, ptr, 4); memcpy(&ab, ptr + 8, 4); ptr += 12;
+            memcpy(&a, ptr, 4); memcpy(&b, ptr + 4, 4); memcpy(&ab, ptr + 8, 4); ptr += 12;
             merges[((uint64_t)a << 32) | (uint64_t)b] = {(int)r, (int)ab};
         }
         // Automatically detect special tokens (angle-bracketed control tokens in vocab, >= 120000 or <...>)
@@ -1312,8 +1314,11 @@ __global__ void add_vec_kernel(const half* __restrict__ a, const half* __restric
 // ============================================================================
 struct Q8Mat {
     int M = 0, K = 0;
+    bool is_q4 = false;
     const half* s0 = nullptr;
     const int4* q = nullptr;
+    const int2* q4 = nullptr;
+    bool valid() const { return q != nullptr || q4 != nullptr; }
 };
 
 struct FP16Mat {
@@ -1385,6 +1390,7 @@ struct Hy41Model {
     VXQHeader hdr{};
     Hy41Tokenizer tok;
     bool use_q8_gate = true;
+    bool use_q4_dense = true;
 
     // Codebooks & signs
     int* d_cb4_i1 = nullptr;
@@ -1484,8 +1490,42 @@ struct Hy41Model {
                m.name == "dfly_layers.logit_correction.out_proj.weight";
     }
 
+    static bool is_q4_dense_tensor(const TensorMeta& m, bool q4_dense) {
+        if (!q4_dense || m.qtype != TYPE_Q8 || (m.cols % GROUP_SIZE) != 0) return false;
+        if (m.name.rfind("dfly_layers.", 0) == 0) {
+            std::string tail = m.name.substr(12);
+            if (tail == "logit_correction.gate_proj.weight" || tail == "logit_correction.up_proj.weight") return true;
+            size_t dot = tail.find('.');
+            if (dot == std::string::npos || tail[0] < '0' || tail[0] > '9') return false;
+            std::string sub = tail.substr(dot + 1);
+            return sub == "self_attn.o_proj.weight" || sub == "self_attn.q_b_proj.weight" ||
+                   sub == "mlp.gate_proj.weight" || sub == "mlp.up_proj.weight" || sub == "mlp.down_proj.weight";
+        }
+        if (m.name.size() >= 3 && m.name[0] == 'L') {
+            size_t dot = m.name.find('.');
+            if (dot == std::string::npos) return false;
+            std::string sub = m.name.substr(dot + 1);
+            return sub == "self_attn.o_proj.weight" || sub == "self_attn.q_b_proj.weight" ||
+                   sub == "mlp.gate_proj.weight" || sub == "mlp.up_proj.weight" || sub == "mlp.down_proj.weight" ||
+                   sub == "mlp.routed_expert_down_proj.weight" || sub == "mlp.routed_expert_up_proj.weight" ||
+                   sub == "mlp.shared_experts.gate_proj.weight" || sub == "mlp.shared_experts.up_proj.weight" ||
+                   sub == "mlp.shared_experts.down_proj.weight";
+        }
+        return false;
+    }
+
     static size_t q8_nbytes(int rows, int cols) {
         return (size_t)rows * (cols / GROUP_SIZE) * sizeof(half) + (size_t)rows * cols;
+    }
+
+    static size_t q4_nbytes(int rows, int cols) {
+        return (size_t)rows * (cols / GROUP_SIZE) * sizeof(half) + (size_t)rows * (cols / 2);
+    }
+
+    static bool contains_hy41_ci(const std::string& s) {
+        std::string lo = s;
+        for (char& c : lo) c = (char)std::tolower((unsigned char)c);
+        return lo.find("hy4.1") != std::string::npos || lo.find("hy41") != std::string::npos;
     }
 
     static std::vector<std::string> discover_shards(const std::string& input_path) {
@@ -1507,20 +1547,53 @@ struct Hy41Model {
         }
         DIR* dp = opendir(dir_path.c_str());
         if (!dp) return {input_path};
-        std::vector<std::string> shards;
+        std::vector<std::string> all_vxq;
+        std::map<std::string, std::vector<std::string>> shard_groups;
         while (struct dirent* de = readdir(dp)) {
             std::string fn = de->d_name;
             if (fn.size() < 4 || fn.substr(fn.size() - 4) != ".vxq") continue;
-            if (!match_prefix.empty() && fn.rfind(match_prefix, 0) != 0) continue;
-            shards.push_back(dir_path + "/" + fn);
+            if (!match_prefix.empty()) {
+                if (fn.rfind(match_prefix, 0) == 0) all_vxq.push_back(dir_path + "/" + fn);
+                continue;
+            }
+            size_t spos = fn.find(".shard-");
+            if (spos != std::string::npos) {
+                shard_groups[fn.substr(0, spos + 7)].push_back(dir_path + "/" + fn);
+            }
+            all_vxq.push_back(dir_path + "/" + fn);
         }
         closedir(dp);
-        std::sort(shards.begin(), shards.end());
-        return shards.empty() ? std::vector<std::string>{input_path} : shards;
+        if (!match_prefix.empty()) {
+            std::sort(all_vxq.begin(), all_vxq.end());
+            return all_vxq.empty() ? std::vector<std::string>{input_path} : all_vxq;
+        }
+        // Directory mode: avoid mixing shards from different models in the same directory!
+        if (!shard_groups.empty()) {
+            const std::vector<std::string>* best = nullptr;
+            for (const auto& kv : shard_groups) {
+                if (contains_hy41_ci(kv.first)) {
+                    if (!best || kv.second.size() > best->size()) best = &kv.second;
+                }
+            }
+            if (!best) {
+                for (const auto& kv : shard_groups) {
+                    if (!best || kv.second.size() > best->size()) best = &kv.second;
+                }
+            }
+            std::vector<std::string> shards = *best;
+            std::sort(shards.begin(), shards.end());
+            return shards;
+        }
+        for (const auto& p : all_vxq) {
+            if (contains_hy41_ci(p)) return {p};
+        }
+        std::sort(all_vxq.begin(), all_vxq.end());
+        return all_vxq.empty() ? std::vector<std::string>{input_path} : all_vxq;
     }
 
-    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true, bool load_dfly = true) {
+    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true, bool load_dfly = true, bool q4_dense = true) {
         use_q8_gate = q8_gate;
+        use_q4_dense = q4_dense;
         auto t0 = std::chrono::steady_clock::now();
         for (int li = 0; li < HY_LAYERS; ++li) {
             layers[li].is_swa = (HY_IS_SWA[li] != 0);
@@ -1540,10 +1613,10 @@ struct Hy41Model {
         CUDA_CHECK(cudaEventCreateWithFlags(&stage_ev[1], cudaEventDisableTiming));
         int cur_stage = 0;
 
-        // Reusable GPU scratch for on-the-fly FP16 -> Q8 conversion (max 16384 * 3072 * 2 = 96 MiB)
+        // Reusable GPU scratch for on-the-fly FP16/Q8 -> Q8/Q4 conversion (max 16384 * 3072 * 2 = 96 MiB)
         half* d_gate_tmp = nullptr;
         size_t d_gate_tmp_bytes = 0;
-        if (use_q8_gate || load_dfly) {
+        if (use_q8_gate || use_q4_dense || load_dfly) {
             d_gate_tmp_bytes = (size_t)HY_NH_MAX * HY_V_DIM * HY_H * sizeof(half);
             CUDA_CHECK(cudaMalloc(&d_gate_tmp, d_gate_tmp_bytes));
         }
@@ -1644,8 +1717,14 @@ struct Hy41Model {
             for (const auto& m : entries) {
                 if (!is_kept_tensor(m.name, load_dfly)) continue;
                 kept.push_back(&m);
-                size_t sz = (is_quantized_gate(m, use_q8_gate) || is_quantized_lc_out(m))
-                          ? q8_nbytes(m.rows, m.cols) : (size_t)m.nbytes;
+                size_t sz = (size_t)m.nbytes;
+                if (is_quantized_gate(m, use_q8_gate)) {
+                    sz = use_q4_dense ? q4_nbytes(m.rows, m.cols) : q8_nbytes(m.rows, m.cols);
+                } else if (is_quantized_lc_out(m)) {
+                    sz = q8_nbytes(m.rows, m.cols);
+                } else if (is_q4_dense_tensor(m, use_q4_dense)) {
+                    sz = q4_nbytes(m.rows, m.cols);
+                }
                 arena_bytes += (sz + 255ULL) & ~255ULL;
             }
             std::sort(kept.begin(), kept.end(), [](const TensorMeta* a, const TensorMeta* b) { return a->offset < b->offset; });
@@ -1673,10 +1752,32 @@ struct Hy41Model {
                     fprintf(stderr, "Expected TYPE_Q8 for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
                     exit(1);
                 }
-                uint8_t* gp = upload_tensor(m);
                 dst.M = m.rows; dst.K = m.cols;
-                dst.s0 = (const half*)gp;
-                dst.q  = (const int4*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                if (is_q4_dense_tensor(m, use_q4_dense)) {
+                    if (m.nbytes > d_gate_tmp_bytes) {
+                        fprintf(stderr, "Q4 conversion scratch too small for %s (%llu bytes)\n",
+                                m.name.c_str(), (unsigned long long)m.nbytes);
+                        exit(1);
+                    }
+                    stream_file_to_gpu(fd, (off_t)m.offset, (size_t)m.nbytes, d_gate_tmp);
+                    size_t qsz = q4_nbytes(m.rows, m.cols);
+                    uint8_t* gp = alloc_in_arena(qsz);
+                    const uint8_t* src_b = (const uint8_t*)d_gate_tmp;
+                    const half* src_s0 = (const half*)src_b;
+                    const int4* src_q4 = (const int4*)(src_b + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                    dst.is_q4 = true;
+                    dst.s0 = (const half*)gp;
+                    dst.q  = nullptr;
+                    dst.q4 = (const int2*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                    q8_to_q4_kernel<<<dim3(m.cols / GROUP_SIZE, (m.rows + 31) / 32), 256, 0, load_stream>>>(
+                        m.rows, m.cols, src_s0, src_q4, (half*)dst.s0, (int2*)dst.q4);
+                } else {
+                    uint8_t* gp = upload_tensor(m);
+                    dst.is_q4 = false;
+                    dst.s0 = (const half*)gp;
+                    dst.q  = (const int4*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                    dst.q4 = nullptr;
+                }
             };
             auto bind_f16 = [&](FP16Mat& dst, const TensorMeta& m) {
                 if (m.qtype != TYPE_FP16) {
@@ -1687,18 +1788,31 @@ struct Hy41Model {
                 dst.w = (const half*)upload_tensor(m);
             };
             auto bind_gate_q8 = [&](Q8Mat& dst, const TensorMeta& m) {
-                size_t qsz = q8_nbytes(m.rows, m.cols);
-                uint8_t* gp = alloc_in_arena(qsz);
                 if (m.nbytes > d_gate_tmp_bytes) {
                     fprintf(stderr, "linear_gate %s exceeds scratch buffer\n", m.name.c_str());
                     exit(1);
                 }
                 stream_file_to_gpu(fd, (off_t)m.offset, (size_t)m.nbytes, d_gate_tmp);
                 dst.M = m.rows; dst.K = m.cols;
-                dst.s0 = (const half*)gp;
-                dst.q  = (const int4*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
-                fp16_to_q8_rht256_kernel<<<dim3(m.cols / 256, m.rows), 32, 0, load_stream>>>(
-                    m.rows, m.cols, d_gate_tmp, d_signs, (half*)dst.s0, (int2*)dst.q);
+                if (use_q4_dense) {
+                    size_t qsz = q4_nbytes(m.rows, m.cols);
+                    uint8_t* gp = alloc_in_arena(qsz);
+                    dst.is_q4 = true;
+                    dst.s0 = (const half*)gp;
+                    dst.q  = nullptr;
+                    dst.q4 = (const int2*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                    fp16_to_q4_rht256_kernel<<<dim3(m.cols / 256, m.rows), 32, 0, load_stream>>>(
+                        m.rows, m.cols, d_gate_tmp, d_signs, (half*)dst.s0, (uint32_t*)dst.q4);
+                } else {
+                    size_t qsz = q8_nbytes(m.rows, m.cols);
+                    uint8_t* gp = alloc_in_arena(qsz);
+                    dst.is_q4 = false;
+                    dst.s0 = (const half*)gp;
+                    dst.q  = (const int4*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                    dst.q4 = nullptr;
+                    fp16_to_q8_rht256_kernel<<<dim3(m.cols / 256, m.rows), 32, 0, load_stream>>>(
+                        m.rows, m.cols, d_gate_tmp, d_signs, (half*)dst.s0, (int2*)dst.q);
+                }
             };
             auto bind_lc_out_q8 = [&](Q8Mat& dst, const TensorMeta& m) {
                 size_t qsz = q8_nbytes(m.rows, m.cols);
@@ -1847,75 +1961,77 @@ struct Hy41Model {
 
         validate();
         // Check if DFly2.1 drafter is completely loaded
-        if (load_dfly && dfly.final_norm && dfly.enorm && dfly.hnorm && dfly.eh_proj.q &&
+        if (load_dfly && dfly.final_norm && dfly.enorm && dfly.hnorm && dfly.eh_proj.valid() &&
             dfly.fuse_g0 && dfly.fuse_g1 && dfly.fuse_g2 &&
-            dfly.lc_hnorm && dfly.lc_enorm && dfly.lc_gate.q && dfly.lc_up.q &&
-            dfly.lc_down.q && dfly.lc_out_q8.q) {
+            dfly.lc_hnorm && dfly.lc_enorm && dfly.lc_gate.valid() && dfly.lc_up.valid() &&
+            dfly.lc_down.valid() && dfly.lc_out_q8.valid()) {
             bool ok = true;
             for (int di = 0; di < DFLY_LAYERS; ++di) {
                 const auto& DL = dfly.layers[di];
                 if (!DL.attn_norm || !DL.ffn_norm || !DL.q_a_norm || !DL.kv_a_norm ||
-                    !DL.attn_post_norm || !DL.attn_sinks || !DL.wq_a.q || !DL.wq_b.q ||
-                    !DL.wkv_a.q || !DL.wkv_b.q || !DL.wo.q ||
-                    (!DL.linear_gate_q8.q && !DL.linear_gate.w) ||
-                    !DL.mlp_gate.q || !DL.mlp_up.q || !DL.mlp_down.q) { ok = false; break; }
+                    !DL.attn_post_norm || !DL.attn_sinks || !DL.wq_a.valid() || !DL.wq_b.valid() ||
+                    !DL.wkv_a.valid() || !DL.wkv_b.valid() || !DL.wo.valid() ||
+                    (!DL.linear_gate_q8.valid() && !DL.linear_gate.w) ||
+                    !DL.mlp_gate.valid() || !DL.mlp_up.valid() || !DL.mlp_down.valid()) { ok = false; break; }
             }
             dfly.has_dfly = ok;
         }
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[hy41] Model ready: %u vocab, %d layers, %.2f GiB GPU weights (gate=%s, dfly2.1=%s) loaded in %.1fs\n",
+        fprintf(stderr, "[hy41] Model ready: %u vocab, %d layers, %.2f GiB GPU weights (dense=%s, gate=%s, dfly2.1=%s) loaded in %.1fs\n",
                 hdr.vocab_size, HY_LAYERS, total_gpu_bytes / (1024.0 * 1024.0 * 1024.0),
-                use_q8_gate ? "Q8" : "FP16", dfly.has_dfly ? "ON" : "OFF", dt);
+                use_q4_dense ? "Q4" : "Q8",
+                use_q8_gate ? (use_q4_dense ? "Q4" : "Q8") : "FP16",
+                dfly.has_dfly ? "ON" : "OFF", dt);
     }
 
     void validate() const {
-        auto req = [](const void* p, const char* name, int li = -1) {
-            if (!p) {
+        auto req = [](bool ok, const char* name, int li = -1) {
+            if (!ok) {
                 if (li >= 0) fprintf(stderr, "[hy41] FATAL: Missing weight L%d.%s (did you download all 4 shards?)\n", li, name);
                 else fprintf(stderr, "[hy41] FATAL: Missing top-level weight %s (did you download all 4 shards?)\n", name);
                 exit(1);
             }
         };
-        req((embed_qtype == TYPE_Q8) ? (const void*)embed_q : (const void*)embed_bf16, "embed_tokens");
-        req(final_norm, "norm.weight");
-        req(hc_head_base, "hc_head.hc_head_base");
-        req(hc_head_fn, "hc_head.hc_head_fn");
-        req(hc_head_scale, "hc_head.hc_head_scale");
-        req(lm_head.q, "lm_head");
+        req((embed_qtype == TYPE_Q8) ? (embed_q != nullptr) : (embed_bf16 != nullptr), "embed_tokens");
+        req(final_norm != nullptr, "norm.weight");
+        req(hc_head_base != nullptr, "hc_head.hc_head_base");
+        req(hc_head_fn != nullptr, "hc_head.hc_head_fn");
+        req(hc_head_scale != nullptr, "hc_head.hc_head_scale");
+        req(lm_head.valid(), "lm_head");
         for (int li = 0; li < HY_LAYERS; ++li) {
             const LayerWeights& L = layers[li];
-            req(L.hc_attn_base, "hc_attn.base", li);
-            req(L.hc_attn_fn, "hc_attn.fn", li);
-            req(L.hc_attn_scale, "hc_attn.scale", li);
-            req(L.hc_mlp_base, "hc_mlp.base", li);
-            req(L.hc_mlp_fn, "hc_mlp.fn", li);
-            req(L.hc_mlp_scale, "hc_mlp.scale", li);
-            req(L.attn_norm, "input_layernorm", li);
-            req(L.q_a_norm, "q_a_layernorm", li);
-            req(L.kv_a_norm, "kv_a_layernorm", li);
-            req(L.attn_post_norm, "post_proj_norm", li);
-            req(L.attn_sinks, "learnable_sink_param", li);
-            req(L.wq_a.q, "q_a_proj", li);
-            req(L.wq_b.q, "q_b_proj", li);
-            req(L.wkv_a.q, "kv_a_proj", li);
-            req(L.wkv_b.q, "kv_b_proj", li);
-            req(L.wo.q, "o_proj", li);
-            req(L.linear_gate_q8.q ? (const void*)L.linear_gate_q8.q : (const void*)L.linear_gate.w, "linear_gate", li);
-            req(L.ffn_norm, "post_attention_layernorm", li);
-            req(L.ffn_post_norm, "ffn_post_norm", li);
+            req(L.hc_attn_base != nullptr, "hc_attn.base", li);
+            req(L.hc_attn_fn != nullptr, "hc_attn.fn", li);
+            req(L.hc_attn_scale != nullptr, "hc_attn.scale", li);
+            req(L.hc_mlp_base != nullptr, "hc_mlp.base", li);
+            req(L.hc_mlp_fn != nullptr, "hc_mlp.fn", li);
+            req(L.hc_mlp_scale != nullptr, "hc_mlp.scale", li);
+            req(L.attn_norm != nullptr, "input_layernorm", li);
+            req(L.q_a_norm != nullptr, "q_a_layernorm", li);
+            req(L.kv_a_norm != nullptr, "kv_a_layernorm", li);
+            req(L.attn_post_norm != nullptr, "post_proj_norm", li);
+            req(L.attn_sinks != nullptr, "learnable_sink_param", li);
+            req(L.wq_a.valid(), "q_a_proj", li);
+            req(L.wq_b.valid(), "q_b_proj", li);
+            req(L.wkv_a.valid(), "kv_a_proj", li);
+            req(L.wkv_b.valid(), "kv_b_proj", li);
+            req(L.wo.valid(), "o_proj", li);
+            req(L.linear_gate_q8.valid() || L.linear_gate.w != nullptr, "linear_gate", li);
+            req(L.ffn_norm != nullptr, "post_attention_layernorm", li);
+            req(L.ffn_post_norm != nullptr, "ffn_post_norm", li);
             if (L.is_dense) {
-                req(L.dense_gate.q, "mlp.gate_proj", li);
-                req(L.dense_up.q, "mlp.up_proj", li);
-                req(L.dense_down.q, "mlp.down_proj", li);
+                req(L.dense_gate.valid(), "mlp.gate_proj", li);
+                req(L.dense_up.valid(), "mlp.up_proj", li);
+                req(L.dense_down.valid(), "mlp.down_proj", li);
             } else {
-                req(L.moe_gate.w, "mlp.gate", li);
-                req(L.routed_down.q, "mlp.routed_expert_down_proj", li);
-                req(L.routed_up.q, "mlp.routed_expert_up_proj", li);
-                req(L.sh_gate.q, "mlp.shared_experts.gate_proj", li);
-                req(L.sh_up.q, "mlp.shared_experts.up_proj", li);
-                req(L.sh_down.q, "mlp.shared_experts.down_proj", li);
-                req(L.moe_gu, "moe.gu", li);
-                req(L.moe_dn, "moe.dn", li);
+                req(L.moe_gate.w != nullptr, "mlp.gate", li);
+                req(L.routed_down.valid(), "mlp.routed_expert_down_proj", li);
+                req(L.routed_up.valid(), "mlp.routed_expert_up_proj", li);
+                req(L.sh_gate.valid(), "mlp.shared_experts.gate_proj", li);
+                req(L.sh_up.valid(), "mlp.shared_experts.up_proj", li);
+                req(L.sh_down.valid(), "mlp.shared_experts.down_proj", li);
+                req(L.moe_gu != nullptr, "moe.gu", li);
+                req(L.moe_dn != nullptr, "moe.dn", li);
             }
         }
     }
@@ -1954,6 +2070,7 @@ struct Hy41State {
     int* d_uniq_cnt = nullptr;         // [8 * 16]
     int* d_uniq_slots = nullptr;       // [8 * 16 * 8]
     int* d_n_uniq = nullptr;           // [1]
+    int* d_uniq_sum = nullptr;         // [1] (optional profile counter)
     half* d_routed_in = nullptr;       // [8 * 1536]
     half* d_moe_gu = nullptr;          // [8 * 16 * 3072]
     int2* d_moe_mid_i8 = nullptr;      // [8 * 16 * 1536 / 8]
@@ -2031,6 +2148,8 @@ struct Hy41State {
         alloc(&d_uniq_cnt, (size_t)HY_B_MAX * HY_TOPK);
         alloc(&d_uniq_slots, (size_t)HY_B_MAX * HY_TOPK * HY_B_MAX);
         alloc(&d_n_uniq, 1);
+        alloc(&d_uniq_sum, 1);
+        CUDA_CHECK(cudaMemset(d_uniq_sum, 0, sizeof(int)));
         alloc(&d_routed_in, (size_t)HY_B_MAX * HY_MOE_LAT);
         alloc(&d_moe_gu, (size_t)HY_B_MAX * HY_TOPK * 2 * HY_MOE_I);
         alloc(&d_moe_mid_i8, (size_t)HY_B_MAX * HY_TOPK * (HY_MOE_I / 8));
@@ -2101,7 +2220,7 @@ struct Hy41State {
         cudaFree(d_o_lat); cudaFree(d_attn_gate); cudaFree(d_attn_out); cudaFree(d_block_out);
         cudaFree(d_dense_g); cudaFree(d_dense_u);
         cudaFree(d_router_logits); cudaFree(d_topk_ids); cudaFree(d_topk_w);
-        cudaFree(d_uniq_exp); cudaFree(d_uniq_cnt); cudaFree(d_uniq_slots); cudaFree(d_n_uniq);
+        cudaFree(d_uniq_exp); cudaFree(d_uniq_cnt); cudaFree(d_uniq_slots); cudaFree(d_n_uniq); cudaFree(d_uniq_sum);
         cudaFree(d_routed_in); cudaFree(d_moe_gu); cudaFree(d_moe_mid_i8); cudaFree(d_moe_mid_sc);
         cudaFree(d_moe_dn); cudaFree(d_moe_lat); cudaFree(d_moe_out);
         cudaFree(d_sh_g); cudaFree(d_sh_u); cudaFree(d_sh_out);
@@ -2124,20 +2243,28 @@ struct Hy41State {
 template <int NB>
 static inline void launch_q8_batch(const Q8Mat& w, const int2* x_i8, const float* x_sc, half* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    q8_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    if (w.is_q4) {
+        q4_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
+    } else {
+        q8_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    }
 }
 
 template <int NB>
 static inline void launch_q8_batch_f32(const Q8Mat& w, const int2* x_i8, const float* x_sc, float* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    q8_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    if (w.is_q4) {
+        q4_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
+    } else {
+        q8_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    }
 }
 
-// Batched 220B Target Forward Pass (NB = 1 for tail/single decode, NB = 8 for prefill & DFly2.1 verification!)
+// Batched 220B Target Forward Pass (NB = 1 for tail/single decode, NB = 5/6/8 for prefill & DFly2.1 verification!)
 template <int NB>
 static void hy41_emit_forward_batch(
     const Hy41Model& M, Hy41State& S, const int* d_token_ids, const int* d_base_pos,
-    bool compute_logits, bool greedy_argmax, cudaStream_t s) {
+    bool compute_logits, bool greedy_argmax, cudaStream_t s, bool track_uniq = false) {
     // 1. Embed NB tokens -> 4 parallel iHC streams each
     if (M.embed_qtype == TYPE_Q8) {
         embed_q8_hc4_batch_kernel<<<dim3(HY_H / 256, NB), 32, 0, s>>>(d_token_ids, M.embed_s0, M.embed_q, M.d_signs, S.d_hc);
@@ -2158,7 +2285,7 @@ static void hy41_emit_forward_batch(
 
         launch_q8_batch<NB>(L.wq_a, S.d_x_i8, S.d_x_sc, S.d_qr, s);
         launch_q8_batch<NB>(L.wkv_a, S.d_x_i8, S.d_x_sc, S.d_kv_a, s);
-        if (L.linear_gate_q8.q) {
+        if (L.linear_gate_q8.valid()) {
             launch_q8_batch<NB>(L.linear_gate_q8, S.d_x_i8, S.d_x_sc, S.d_attn_gate, s);
         } else {
             fp16_gemm_kernel<half, NB><<<(L.linear_gate.M + 15) / 16, 256, 0, s>>>(
@@ -2200,7 +2327,8 @@ static void hy41_emit_forward_batch(
                 HY_EXPERTS, HY_H, (const int4*)L.moe_gate.w, (const int4*)S.d_norm, S.d_router_logits);
             hy_router_top16_batch_kernel<<<NB, 256, 0, s>>>(S.d_router_logits, L.moe_bias, S.d_topk_ids, S.d_topk_w);
             moe_group_unique_kernel<<<1, 256, 0, s>>>(
-                NB * HY_TOPK, S.d_topk_ids, S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq);
+                NB * HY_TOPK, S.d_topk_ids, S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq,
+                track_uniq ? S.d_uniq_sum : nullptr);
 
             launch_q8_batch<NB>(L.sh_gate, S.d_x_i8, S.d_x_sc, S.d_sh_g, s);
             launch_q8_batch<NB>(L.sh_up,   S.d_x_i8, S.d_x_sc, S.d_sh_u, s);
@@ -2211,15 +2339,17 @@ static void hy41_emit_forward_batch(
             launch_q8_batch<NB>(L.sh_down, S.d_x_i8, S.d_x_sc, S.d_sh_out, s);
 
             // Deduplicated half-warp MoE: loads each unique active expert ONCE across all NB tokens!
+            // Chunked C_TILE = (NB == 1 ? 1 : 2) keeps register usage <= 64 for 2x SM occupancy on GB10!
+            constexpr int MOE_CT = (NB == 1) ? 1 : 2;
             rht256_i8_batch_kernel<<<dim3(HY_MOE_LAT / 256, NB), 32, 0, s>>>(HY_MOE_LAT, S.d_routed_in, M.d_signs, S.d_x_i8, S.d_x_sc);
-            moe_mixed_grouped_dp4a_kernel<NB><<<dim3((2 * HY_MOE_I + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
+            moe_mixed_grouped_dp4a_kernel<MOE_CT><<<dim3((2 * HY_MOE_I + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
                 2 * HY_MOE_I, HY_MOE_LAT, false,
                 S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq, L.moe_gu,
                 M.d_cb4_i1, M.cb4_scale, M.d_cb8_i2, M.cb8_scale,
                 (const int4*)S.d_x_i8, S.d_x_sc, S.d_moe_gu);
             moe_clamped_swiglu_rht256_i8_kernel<<<dim3(HY_MOE_I / 256, NB * HY_TOPK), 32, 0, s>>>(
                 S.d_moe_gu, M.d_signs, S.d_moe_mid_i8, S.d_moe_mid_sc);
-            moe_mixed_grouped_dp4a_kernel<NB><<<dim3((HY_MOE_LAT + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
+            moe_mixed_grouped_dp4a_kernel<MOE_CT><<<dim3((HY_MOE_LAT + 31) / 32, NB * HY_TOPK), 256, 0, s>>>(
                 HY_MOE_LAT, HY_MOE_I, true,
                 S.d_uniq_exp, S.d_uniq_cnt, S.d_uniq_slots, S.d_n_uniq, L.moe_dn,
                 M.d_cb4_i1, M.cb4_scale, M.d_cb8_i2, M.cb8_scale,
@@ -2252,7 +2382,7 @@ static void hy41_emit_forward_batch(
 // DFly2.1 Parallel Block-Diffusion Speculative Drafter (NB = 7, 100% On-GPU, Graph-Safe!)
 // Reads S.d_df_anchor_pos[0..1] ({bonus_tok, pos}) and S.d_df_target_h (post-final_norm at pos-1).
 // Writes S.d_df_verify_ids[0..7] = [bonus_tok, draft_0..6] directly on GPU!
-static void hy41_emit_dfly_draft(const Hy41Model& M, Hy41State& S, cudaStream_t s) {
+static void hy41_emit_dfly_draft(const Hy41Model& M, Hy41State& S, cudaStream_t s, int draft_k = DFLY_QWIDTH) {
     const DFlyWeights& D = M.dfly;
     const int* d_anchor = S.d_df_anchor_pos + 0;
     const int* d_pos    = S.d_df_anchor_pos + 1;
@@ -2284,7 +2414,7 @@ static void hy41_emit_dfly_draft(const Hy41Model& M, Hy41State& S, cudaStream_t 
 
         launch_q8_batch<DFLY_QWIDTH>(DL.wq_a, S.d_x_i8, S.d_x_sc, S.d_qr, s);
         launch_q8_batch<DFLY_QWIDTH>(DL.wkv_a, S.d_x_i8, S.d_x_sc, S.d_kv_a, s);
-        if (DL.linear_gate_q8.q) {
+        if (DL.linear_gate_q8.valid()) {
             launch_q8_batch<DFLY_QWIDTH>(DL.linear_gate_q8, S.d_x_i8, S.d_x_sc, S.d_attn_gate, s);
         } else {
             fp16_gemm_kernel<half, DFLY_QWIDTH><<<(DL.linear_gate.M + 15) / 16, 256, 0, s>>>(
@@ -2328,8 +2458,8 @@ static void hy41_emit_dfly_draft(const Hy41Model& M, Hy41State& S, cudaStream_t 
     rht256_i8_batch_kernel<<<dim3(HY_H / 256, DFLY_QWIDTH), 32, 0, s>>>(HY_H, S.d_df_h, M.d_signs, S.d_x_i8, S.d_x_sc);
     launch_q8_batch_f32<DFLY_QWIDTH>(M.lm_head, S.d_x_i8, S.d_x_sc, S.d_df_base_logits, s);
 
-    // 5. Unrolled 7-Step Low-Rank LogitCorrection + Fused Argmax -> S.d_df_verify_ids[1..7]
-    for (int step = 0; step < DFLY_QWIDTH; ++step) {
+    // 5. Unrolled draft_k-Step Low-Rank LogitCorrection + Fused Argmax -> S.d_df_verify_ids[1..draft_k]
+    for (int step = 0; step < draft_k; ++step) {
         const int* prev_tok_ptr = S.d_df_verify_ids + step;  // step 0 reads bonus_tok at [0], writes draft_0 at [1], etc.!
         if (M.embed_qtype == TYPE_Q8) {
             embed_q8_flat_batch_kernel<<<dim3(HY_H / 256, 1), 32, 0, s>>>(
@@ -2402,7 +2532,10 @@ int main(int argc, char** argv) {
                 "  -t <temp>       Sampling temperature (default: 0.0 = greedy)\n"
                 "  --top-p <p>     Top-p nucleus sampling (default: 0.95)\n"
                 "  --seed <n>      RNG seed (default: 42)\n"
-                "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q8\n"
+                "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q4/Q8\n"
+                "  --q8-dense      Keep dense linear layers in Q8 instead of on-the-fly Q4\n"
+                "  --draft-k <k>   DFly2.1 drafts to verify per step: 4, 5, or 7 (default: 7)\n"
+                "  --profile       Print per-step DFly vs Target Verify GPU ms and MoE unique count\n"
                 "  --no-spec       Disable DFly2.1 parallel speculative decoding\n"
                 "  --no-graph      Disable CUDA Graph capture\n",
                 argv[0]);
@@ -2411,8 +2544,8 @@ int main(int argc, char** argv) {
 
     std::string model_path = argv[1];
     std::string prompt = "Write a clean Python implementation of binary_search.";
-    bool use_chat = false, no_think = false, fp16_gate = false, no_spec = false, no_graph = false;
-    int max_gen = 256, max_ctx = 8192;
+    bool use_chat = false, no_think = false, fp16_gate = false, q8_dense = false, no_spec = false, no_graph = false, profile = false;
+    int max_gen = 256, max_ctx = 8192, draft_k = DFLY_QWIDTH;
     float temp = 0.0f, top_p = 0.95f;
     uint32_t seed = 42;
 
@@ -2427,9 +2560,17 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < argc) top_p = (float)std::atof(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) seed = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (a == "--fp16-gate") fp16_gate = true;
+        else if (a == "--q8-dense") q8_dense = true;
+        else if (a == "--draft-k" && i + 1 < argc) draft_k = std::atoi(argv[++i]);
+        else if (a == "--profile") profile = true;
         else if (a == "--no-spec") no_spec = true;
         else if (a == "--no-graph") no_graph = true;
     }
+    if (draft_k != 4 && draft_k != 5 && draft_k != 7) {
+        fprintf(stderr, "Unsupported --draft-k %d (use 4, 5, or 7); clamping to 7\n", draft_k);
+        draft_k = 7;
+    }
+    const int verify_w = draft_k + 1;
 
     bool greedy = (temp <= 1e-5f);
     bool want_dfly = !no_spec && greedy;
@@ -2438,7 +2579,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "[hy41] Discovered %zu shard(s)\n", shards.size());
 
     Hy41Model model;
-    model.load(shards, !fp16_gate, want_dfly);
+    model.load(shards, !fp16_gate, want_dfly, !q8_dense);
     bool use_spec = want_dfly && model.dfly.has_dfly;
 
     Hy41State state;
@@ -2463,8 +2604,18 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
 
-    cudaGraph_t g_pf8 = nullptr, g_pf1 = nullptr, g_dec1 = nullptr, g_spec = nullptr;
-    cudaGraphExec_t exec_pf8 = nullptr, exec_pf1 = nullptr, exec_dec1 = nullptr, exec_spec = nullptr;
+    auto emit_verify = [&](bool track_uniq) {
+        if (verify_w == 5) {
+            hy41_emit_forward_batch<5>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream, track_uniq);
+        } else if (verify_w == 6) {
+            hy41_emit_forward_batch<6>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream, track_uniq);
+        } else {
+            hy41_emit_forward_batch<8>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream, track_uniq);
+        }
+    };
+
+    cudaGraph_t g_pf8 = nullptr, g_pf1 = nullptr, g_dec1 = nullptr, g_spec = nullptr, g_dfly = nullptr, g_ver = nullptr;
+    cudaGraphExec_t exec_pf8 = nullptr, exec_pf1 = nullptr, exec_dec1 = nullptr, exec_spec = nullptr, exec_dfly = nullptr, exec_ver = nullptr;
     if (!no_graph) {
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         hy41_emit_forward_batch<8>(model, state, state.d_batch_ids, state.d_base_pos, false, false, stream);
@@ -2482,12 +2633,24 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGraphInstantiate(&exec_dec1, g_dec1, 0));
 
         if (use_spec) {
-            // Single Mega-Graph: DFly2.1 Draft(7) -> Target Verify(8) with ZERO intermediate CPU sync!
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-            hy41_emit_dfly_draft(model, state, stream);
-            hy41_emit_forward_batch<8>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &g_spec));
-            CUDA_CHECK(cudaGraphInstantiate(&exec_spec, g_spec, 0));
+            if (profile) {
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                hy41_emit_dfly_draft(model, state, stream, draft_k);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &g_dfly));
+                CUDA_CHECK(cudaGraphInstantiate(&exec_dfly, g_dfly, 0));
+
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                emit_verify(true);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &g_ver));
+                CUDA_CHECK(cudaGraphInstantiate(&exec_ver, g_ver, 0));
+            } else {
+                // Single Mega-Graph: DFly2.1 Draft -> Target Verify with ZERO intermediate CPU sync!
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                hy41_emit_dfly_draft(model, state, stream, draft_k);
+                emit_verify(false);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &g_spec));
+                CUDA_CHECK(cudaGraphInstantiate(&exec_spec, g_spec, 0));
+            }
         }
     }
 
@@ -2582,28 +2745,51 @@ int main(int argc, char** argv) {
     auto t_dec0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
     int spec_steps = 0, spec_accepted_total = 0;
+    double prof_dfly_ms = 0.0, prof_ver_ms = 0.0;
+    cudaEvent_t ev_p0 = nullptr, ev_p1 = nullptr, ev_p2 = nullptr;
+    if (profile) {
+        CUDA_CHECK(cudaEventCreate(&ev_p0));
+        CUDA_CHECK(cudaEventCreate(&ev_p1));
+        CUDA_CHECK(cudaEventCreate(&ev_p2));
+        CUDA_CHECK(cudaMemsetAsync(state.d_uniq_sum, 0, sizeof(int), stream));
+    }
 
     if (use_spec) {
         // Emit the first token produced by prefill (bonus_tok for position pos)
         bool alive = (max_gen > 0 && pos < max_ctx && emit_tok(next_tok));
         if (alive) gen_cnt++;
 
-        while (alive && gen_cnt < max_gen && pos + DFLY_VWIDTH <= max_ctx) {
+        while (alive && gen_cnt < max_gen && pos + verify_w <= max_ctx) {
             state.h_df_anchor_pos[0] = next_tok;
             state.h_df_anchor_pos[1] = pos;
             CUDA_CHECK(cudaMemcpyAsync(state.d_df_anchor_pos, state.h_df_anchor_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
-            if (!no_graph) {
+            if (profile) {
+                CUDA_CHECK(cudaEventRecord(ev_p0, stream));
+                if (!no_graph) CUDA_CHECK(cudaGraphLaunch(exec_dfly, stream));
+                else hy41_emit_dfly_draft(model, state, stream, draft_k);
+                CUDA_CHECK(cudaEventRecord(ev_p1, stream));
+                if (!no_graph) CUDA_CHECK(cudaGraphLaunch(exec_ver, stream));
+                else emit_verify(true);
+                CUDA_CHECK(cudaEventRecord(ev_p2, stream));
+            } else if (!no_graph) {
                 CUDA_CHECK(cudaGraphLaunch(exec_spec, stream));
             } else {
-                hy41_emit_dfly_draft(model, state, stream);
-                hy41_emit_forward_batch<8>(model, state, state.d_df_verify_ids, state.d_df_anchor_pos + 1, true, true, stream);
+                hy41_emit_dfly_draft(model, state, stream, draft_k);
+                emit_verify(false);
             }
-            CUDA_CHECK(cudaMemcpyAsync(state.h_df_verify_ids, state.d_df_verify_ids, DFLY_VWIDTH * sizeof(int), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(state.h_batch_argmax, state.d_batch_argmax, DFLY_VWIDTH * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(state.h_df_verify_ids, state.d_df_verify_ids, verify_w * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(state.h_batch_argmax, state.d_batch_argmax, verify_w * sizeof(int), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (profile) {
+                float ms1 = 0.0f, ms2 = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms1, ev_p0, ev_p1));
+                CUDA_CHECK(cudaEventElapsedTime(&ms2, ev_p1, ev_p2));
+                prof_dfly_ms += ms1;
+                prof_ver_ms += ms2;
+            }
 
             int k = 0;
-            while (k < DFLY_QWIDTH && state.h_batch_argmax[k] == state.h_df_verify_ids[k + 1]) k++;
+            while (k < draft_k && state.h_batch_argmax[k] == state.h_df_verify_ids[k + 1]) k++;
             spec_steps++;
             spec_accepted_total += (k + 1);
 
@@ -2644,27 +2830,45 @@ int main(int argc, char** argv) {
     }
     double dt_dec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     printf("\n");
+    const char* dense_str = q8_dense ? "q8" : "q4";
+    const char* gate_str = fp16_gate ? "fp16" : (q8_dense ? "q8" : "q4");
     if (spec_steps > 0) {
-        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [DFly2.1 avg=%.2f tok/step, %s, gate=%s]\n",
+        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [DFly2.1 k=%d avg=%.2f tok/step, %s, dense=%s, gate=%s]\n",
                 pf_n, dt_pf, pf_n / std::max(dt_pf, 1e-6),
                 gen_cnt, dt_dec, gen_cnt / std::max(dt_dec, 1e-6),
-                (double)spec_accepted_total / spec_steps,
-                no_graph ? "eager" : "graph", fp16_gate ? "fp16" : "q8");
+                draft_k, (double)spec_accepted_total / spec_steps,
+                no_graph ? "eager" : "graph", dense_str, gate_str);
+        if (profile) {
+            int h_uniq_sum = 0;
+            CUDA_CHECK(cudaMemcpy(&h_uniq_sum, state.d_uniq_sum, sizeof(int), cudaMemcpyDeviceToHost));
+            double avg_dfly = prof_dfly_ms / spec_steps;
+            double avg_ver  = prof_ver_ms / spec_steps;
+            double avg_uniq = (double)h_uniq_sum / ((double)spec_steps * (HY_LAYERS - 1));
+            fprintf(stderr, "[profile] dfly=%.2fms | verify(B=%d)=%.2fms | step=%.2fms | avg_uniq_experts=%.1f / %d\n",
+                    avg_dfly, verify_w, avg_ver, avg_dfly + avg_ver, avg_uniq, verify_w * HY_TOPK);
+        }
     } else {
-        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [%s, gate=%s]\n",
+        fprintf(stderr, "\n[hy41] Prefill: %zu tok in %.2fs (%.1f tok/s) | Decode: %d tok in %.2fs (%.2f tok/s) [%s, dense=%s, gate=%s]\n",
                 pf_n, dt_pf, pf_n / std::max(dt_pf, 1e-6),
                 gen_cnt, dt_dec, gen_cnt / std::max(dt_dec, 1e-6),
-                no_graph ? "eager" : "graph", fp16_gate ? "fp16" : "q8");
+                no_graph ? "eager" : "graph", dense_str, gate_str);
     }
 
+    if (ev_p0) cudaEventDestroy(ev_p0);
+    if (ev_p1) cudaEventDestroy(ev_p1);
+    if (ev_p2) cudaEventDestroy(ev_p2);
     if (exec_pf8) cudaGraphExecDestroy(exec_pf8);
     if (exec_pf1) cudaGraphExecDestroy(exec_pf1);
     if (exec_dec1) cudaGraphExecDestroy(exec_dec1);
     if (exec_spec) cudaGraphExecDestroy(exec_spec);
+    if (exec_dfly) cudaGraphExecDestroy(exec_dfly);
+    if (exec_ver) cudaGraphExecDestroy(exec_ver);
     if (g_pf8) cudaGraphDestroy(g_pf8);
     if (g_pf1) cudaGraphDestroy(g_pf1);
     if (g_dec1) cudaGraphDestroy(g_dec1);
     if (g_spec) cudaGraphDestroy(g_spec);
+    if (g_dfly) cudaGraphDestroy(g_dfly);
+    if (g_ver) cudaGraphDestroy(g_ver);
     cudaStreamDestroy(stream);
     return 0;
 }
