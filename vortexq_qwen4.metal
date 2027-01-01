@@ -27,7 +27,12 @@ constant uint VQ_TYPE_VQ2 = 2u;
 constant uint VQ_TYPE_VQ4 = 4u;
 constant uint VQ_TYPE_VQ6 = 6u;
 constant uint VQ_TYPE_VQ15 = 15u;
+constant uint VQ_TYPE_PROG_Q3 = 21u;
+constant uint VQ_TYPE_PROG_Q4 = 22u;
+constant uint VQ_TYPE_PROG_Q6 = 23u;
+constant uint VQ_TYPE_PROG_Q8 = 24u;
 constant uint VQ_TYPE_U8_BIT = 64u;
+constant uint VQ_TYPE_PROG_SYMM_BIT = 128u;
 
 struct ExpMeta {
     ulong byte_off;
@@ -6464,4 +6469,265 @@ kernel void vis_f32_to_f16_kernel(
     constant int& total [[buffer(2)]],
     uint i [[thread_position_in_grid]]) {
     if (int(i) < total) out[i] = half(in[i]);
+}
+
+// ============================================================================
+// Progressive Bit-Sliced Mid-Riser RHT-256 INT8 (Q3 / Q4 / Q6 / Q8) Metal Kernels
+// Load-time GPU bit-plane merge + native zero-slowdown FP16 GEMV kernels!
+// ============================================================================
+inline void prog_unpack_p0_32_metal(
+    uint w0, uint w1, uint w2,
+    thread uint& v0, thread uint& v1, thread uint& v2, thread uint& v3,
+    thread uint& v4, thread uint& v5, thread uint& v6, thread uint& v7) {
+    v0 =  w0       & 0x07070707u;
+    v1 = (w0 >> 3) & 0x07070707u;
+    v2 = ((w0 >> 6) & 0x03030303u) | ((w1 & 0x01010101u) << 2);
+    v3 = (w1 >> 1) & 0x07070707u;
+    v4 = (w1 >> 4) & 0x07070707u;
+    v5 = ((w1 >> 7) & 0x01010101u) | ((w2 & 0x03030303u) << 1);
+    v6 = (w2 >> 2) & 0x07070707u;
+    v7 = (w2 >> 5) & 0x07070707u;
+}
+
+kernel void prog_merge_to_q4_metal(
+    device const uint* p0 [[buffer(0)]],
+    device const uint* p1 [[buffer(1)]],
+    device uint2* out_q4 [[buffer(2)]],
+    constant ulong& n_blk32 [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+    ulong i = ulong(gid);
+    if (i >= n_blk32) return;
+    uint v0, v1, v2, v3, v4, v5, v6, v7;
+    prog_unpack_p0_32_metal(p0[i * 3 + 0], p0[i * 3 + 1], p0[i * 3 + 2], v0, v1, v2, v3, v4, v5, v6, v7);
+    uint b4 = p1[i];
+    uint q0 = (v0 << 1) | ( b4       & 0x01010101u);
+    uint q1 = (v1 << 1) | ((b4 >> 1) & 0x01010101u);
+    uint q2 = (v2 << 1) | ((b4 >> 2) & 0x01010101u);
+    uint q3 = (v3 << 1) | ((b4 >> 3) & 0x01010101u);
+    uint q4 = (v4 << 1) | ((b4 >> 4) & 0x01010101u);
+    uint q5 = (v5 << 1) | ((b4 >> 5) & 0x01010101u);
+    uint q6 = (v6 << 1) | ((b4 >> 6) & 0x01010101u);
+    uint q7 = (v7 << 1) | ((b4 >> 7) & 0x01010101u);
+    out_q4[i * 2 + 0] = uint2(q0 | (q1 << 4), q2 | (q3 << 4));
+    out_q4[i * 2 + 1] = uint2(q4 | (q5 << 4), q6 | (q7 << 4));
+}
+
+kernel void prog_merge_to_q6_metal(
+    device const uint* p0 [[buffer(0)]],
+    device const uint* p1 [[buffer(1)]],
+    device const uint* p2 [[buffer(2)]],
+    device uint2* out_q4 [[buffer(3)]],
+    device uint* out_p2 [[buffer(4)]],
+    constant ulong& n_blk32 [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    ulong i = ulong(gid);
+    if (i >= n_blk32) return;
+    uint v0, v1, v2, v3, v4, v5, v6, v7;
+    prog_unpack_p0_32_metal(p0[i * 3 + 0], p0[i * 3 + 1], p0[i * 3 + 2], v0, v1, v2, v3, v4, v5, v6, v7);
+    uint b4 = p1[i];
+    uint q0 = (v0 << 1) | ( b4       & 0x01010101u);
+    uint q1 = (v1 << 1) | ((b4 >> 1) & 0x01010101u);
+    uint q2 = (v2 << 1) | ((b4 >> 2) & 0x01010101u);
+    uint q3 = (v3 << 1) | ((b4 >> 3) & 0x01010101u);
+    uint q4 = (v4 << 1) | ((b4 >> 4) & 0x01010101u);
+    uint q5 = (v5 << 1) | ((b4 >> 5) & 0x01010101u);
+    uint q6 = (v6 << 1) | ((b4 >> 6) & 0x01010101u);
+    uint q7 = (v7 << 1) | ((b4 >> 7) & 0x01010101u);
+    out_q4[i * 2 + 0] = uint2(q0 | (q1 << 4), q2 | (q3 << 4));
+    out_q4[i * 2 + 1] = uint2(q4 | (q5 << 4), q6 | (q7 << 4));
+    out_p2[i * 2 + 0] = p2[i * 2 + 0];
+    out_p2[i * 2 + 1] = p2[i * 2 + 1];
+}
+
+kernel void prog_merge_to_q8_metal(
+    device const uint* p0 [[buffer(0)]],
+    device const uint* p1 [[buffer(1)]],
+    device const uint* p2 [[buffer(2)]],
+    device const uint* p3 [[buffer(3)]],
+    device uint4* out_q8 [[buffer(4)]],
+    constant ulong& n_blk32 [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    ulong i = ulong(gid);
+    if (i >= n_blk32) return;
+    uint v0, v1, v2, v3, v4, v5, v6, v7;
+    prog_unpack_p0_32_metal(p0[i * 3 + 0], p0[i * 3 + 1], p0[i * 3 + 2], v0, v1, v2, v3, v4, v5, v6, v7);
+    uint b4 = p1[i];
+    uint p2_lo = p2[i * 2 + 0], p2_hi = p2[i * 2 + 1];
+    uint p3_lo = p3[i * 2 + 0], p3_hi = p3[i * 2 + 1];
+    uint q0 = (v0 << 1) | ( b4       & 0x01010101u);
+    uint q1 = (v1 << 1) | ((b4 >> 1) & 0x01010101u);
+    uint q2 = (v2 << 1) | ((b4 >> 2) & 0x01010101u);
+    uint q3 = (v3 << 1) | ((b4 >> 3) & 0x01010101u);
+    uint q4 = (v4 << 1) | ((b4 >> 4) & 0x01010101u);
+    uint q5 = (v5 << 1) | ((b4 >> 5) & 0x01010101u);
+    uint q6 = (v6 << 1) | ((b4 >> 6) & 0x01010101u);
+    uint q7 = (v7 << 1) | ((b4 >> 7) & 0x01010101u);
+    uint u0 = ((((q0 << 2) | ( p2_lo       & 0x03030303u)) << 2) | ( p3_lo       & 0x03030303u)) ^ 0x80808080u;
+    uint u1 = ((((q1 << 2) | ((p2_lo >> 2) & 0x03030303u)) << 2) | ((p3_lo >> 2) & 0x03030303u)) ^ 0x80808080u;
+    uint u2 = ((((q2 << 2) | ((p2_lo >> 4) & 0x03030303u)) << 2) | ((p3_lo >> 4) & 0x03030303u)) ^ 0x80808080u;
+    uint u3 = ((((q3 << 2) | ((p2_lo >> 6) & 0x03030303u)) << 2) | ((p3_lo >> 6) & 0x03030303u)) ^ 0x80808080u;
+    uint u4 = ((((q4 << 2) | ( p2_hi       & 0x03030303u)) << 2) | ( p3_hi       & 0x03030303u)) ^ 0x80808080u;
+    uint u5 = ((((q5 << 2) | ((p2_hi >> 2) & 0x03030303u)) << 2) | ((p3_hi >> 2) & 0x03030303u)) ^ 0x80808080u;
+    uint u6 = ((((q6 << 2) | ((p2_hi >> 4) & 0x03030303u)) << 2) | ((p3_hi >> 4) & 0x03030303u)) ^ 0x80808080u;
+    uint u7 = ((((q7 << 2) | ((p2_hi >> 6) & 0x03030303u)) << 2) | ((p3_hi >> 6) & 0x03030303u)) ^ 0x80808080u;
+    out_q8[i * 2 + 0] = uint4(u0, u1, u2, u3);
+    out_q8[i * 2 + 1] = uint4(u4, u5, u6, u7);
+}
+
+inline float prog_dot_u4_h4(uint packed_u8, half4 x) {
+    float4 w = float4(float(packed_u8 & 0xFFu), float((packed_u8 >> 8) & 0xFFu),
+                      float((packed_u8 >> 16) & 0xFFu), float(packed_u8 >> 24));
+    return dot(w, float4(x));
+}
+
+inline float prog_dot_i4_h4(uint packed_i8, half4 x) {
+    char4 c = as_type<char4>(packed_i8);
+    return dot(float4(float(c.x), float(c.y), float(c.z), float(c.w)), float4(x));
+}
+
+// Native Progressive Q3/Q4/Q6/Q8 GEMV for Apple Silicon (1 warp = 2 rows, 16 rows/TG)
+kernel void prog_q3_gemv_h(
+    device const half* s0 [[buffer(0)]],
+    device const uint* p0 [[buffer(1)]],
+    device const half4* x_h4 [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant GemvParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int row0 = (int(gid) * 8 + int(warp)) * 2;
+    if (row0 >= p.M) return;
+    int n32 = p.K >> 5, ng = p.K >> 7;
+    float neg_bias = (p.per_slot_x != 0) ? -112.5f : -112.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    bool has1 = (row0 + 1 < p.M);
+    for (int i32 = int(lane); i32 < n32; i32 += 32) {
+        uint v[8];
+        ulong off0 = ulong(row0) * ulong(n32) * 3ul + ulong(i32) * 3ul;
+        prog_unpack_p0_32_metal(p0[off0], p0[off0 + 1], p0[off0 + 2], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        float s_0 = float(s0[ulong(row0) * ulong(ng) + ulong(i32 >> 2)]);
+        float d0 = 0.0f, xs = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            half4 xv = x_h4[i32 * 8 + k];
+            d0 += prog_dot_u4_h4(v[k], xv);
+            xs += h4_sum(xv);
+        }
+        acc0 = fma(s_0, fma(32.0f, d0, neg_bias * xs), acc0);
+        if (has1) {
+            ulong off1 = ulong(row0 + 1) * ulong(n32) * 3ul + ulong(i32) * 3ul;
+            prog_unpack_p0_32_metal(p0[off1], p0[off1 + 1], p0[off1 + 2], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+            float s_1 = float(s0[ulong(row0 + 1) * ulong(ng) + ulong(i32 >> 2)]);
+            float d1 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) d1 += prog_dot_u4_h4(v[k], x_h4[i32 * 8 + k]);
+            acc1 = fma(s_1, fma(32.0f, d1, neg_bias * xs), acc1);
+        }
+    }
+    acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+    if (lane == 0) { out[row0] = half(acc0); if (has1) out[row0 + 1] = half(acc1); }
+}
+
+kernel void prog_q4_gemv_h(
+    device const half* s0 [[buffer(0)]],
+    device const uint2* q4 [[buffer(1)]],
+    device const half4* x_h4 [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant GemvParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int row0 = (int(gid) * 8 + int(warp)) * 2;
+    if (row0 >= p.M) return;
+    int n16 = p.K >> 4, ng = p.K >> 7;
+    float neg_bias = (p.per_slot_x != 0) ? -120.5f : -120.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    bool has1 = (row0 + 1 < p.M);
+    for (int idx = int(lane); idx < n16; idx += 32) {
+        half4 x0 = x_h4[idx * 4 + 0], x1 = x_h4[idx * 4 + 1], x2 = x_h4[idx * 4 + 2], x3 = x_h4[idx * 4 + 3];
+        float xs = h4_sum(x0) + h4_sum(x1) + h4_sum(x2) + h4_sum(x3);
+        uint2 pv0 = q4[ulong(row0) * ulong(n16) + ulong(idx)];
+        float d0 = prog_dot_u4_h4(pv0.x & 0x0F0F0F0Fu, x0) + prog_dot_u4_h4((pv0.x >> 4) & 0x0F0F0F0Fu, x1)
+                 + prog_dot_u4_h4(pv0.y & 0x0F0F0F0Fu, x2) + prog_dot_u4_h4((pv0.y >> 4) & 0x0F0F0F0Fu, x3);
+        acc0 = fma(float(s0[ulong(row0) * ulong(ng) + ulong(idx >> 3)]), fma(16.0f, d0, neg_bias * xs), acc0);
+        if (has1) {
+            uint2 pv1 = q4[ulong(row0 + 1) * ulong(n16) + ulong(idx)];
+            float d1 = prog_dot_u4_h4(pv1.x & 0x0F0F0F0Fu, x0) + prog_dot_u4_h4((pv1.x >> 4) & 0x0F0F0F0Fu, x1)
+                     + prog_dot_u4_h4(pv1.y & 0x0F0F0F0Fu, x2) + prog_dot_u4_h4((pv1.y >> 4) & 0x0F0F0F0Fu, x3);
+            acc1 = fma(float(s0[ulong(row0 + 1) * ulong(ng) + ulong(idx >> 3)]), fma(16.0f, d1, neg_bias * xs), acc1);
+        }
+    }
+    acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+    if (lane == 0) { out[row0] = half(acc0); if (has1) out[row0 + 1] = half(acc1); }
+}
+
+kernel void prog_q6_gemv_h(
+    device const half* s0 [[buffer(0)]],
+    device const uint2* q4 [[buffer(1)]],
+    device const uint* p2 [[buffer(2)]],
+    device const half4* x_h4 [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant GemvParams& p [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int row0 = (int(gid) * 8 + int(warp)) * 2;
+    if (row0 >= p.M) return;
+    int n16 = p.K >> 4, ng = p.K >> 7;
+    float neg_bias = (p.per_slot_x != 0) ? -126.5f : -126.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    bool has1 = (row0 + 1 < p.M);
+    for (int idx = int(lane); idx < n16; idx += 32) {
+        half4 x0 = x_h4[idx * 4 + 0], x1 = x_h4[idx * 4 + 1], x2 = x_h4[idx * 4 + 2], x3 = x_h4[idx * 4 + 3];
+        float xs = h4_sum(x0) + h4_sum(x1) + h4_sum(x2) + h4_sum(x3);
+        uint2 pv0 = q4[ulong(row0) * ulong(n16) + ulong(idx)];
+        uint w2_0 = p2[ulong(row0) * ulong(n16) + ulong(idx)];
+        float d0 = prog_dot_u4_h4(((pv0.x & 0x0F0F0F0Fu) << 2) | (w2_0 & 0x03030303u), x0)
+                 + prog_dot_u4_h4((((pv0.x >> 4) & 0x0F0F0F0Fu) << 2) | ((w2_0 >> 2) & 0x03030303u), x1)
+                 + prog_dot_u4_h4(((pv0.y & 0x0F0F0F0Fu) << 2) | ((w2_0 >> 4) & 0x03030303u), x2)
+                 + prog_dot_u4_h4((((pv0.y >> 4) & 0x0F0F0F0Fu) << 2) | ((w2_0 >> 6) & 0x03030303u), x3);
+        acc0 = fma(float(s0[ulong(row0) * ulong(ng) + ulong(idx >> 3)]), fma(4.0f, d0, neg_bias * xs), acc0);
+        if (has1) {
+            uint2 pv1 = q4[ulong(row0 + 1) * ulong(n16) + ulong(idx)];
+            uint w2_1 = p2[ulong(row0 + 1) * ulong(n16) + ulong(idx)];
+            float d1 = prog_dot_u4_h4(((pv1.x & 0x0F0F0F0Fu) << 2) | (w2_1 & 0x03030303u), x0)
+                     + prog_dot_u4_h4((((pv1.x >> 4) & 0x0F0F0F0Fu) << 2) | ((w2_1 >> 2) & 0x03030303u), x1)
+                     + prog_dot_u4_h4(((pv1.y & 0x0F0F0F0Fu) << 2) | ((w2_1 >> 4) & 0x03030303u), x2)
+                     + prog_dot_u4_h4((((pv1.y >> 4) & 0x0F0F0F0Fu) << 2) | ((w2_1 >> 6) & 0x03030303u), x3);
+            acc1 = fma(float(s0[ulong(row0 + 1) * ulong(ng) + ulong(idx >> 3)]), fma(4.0f, d1, neg_bias * xs), acc1);
+        }
+    }
+    acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+    if (lane == 0) { out[row0] = half(acc0); if (has1) out[row0 + 1] = half(acc1); }
+}
+
+kernel void prog_q8_gemv_h(
+    device const half* s0 [[buffer(0)]],
+    device const uint4* q8 [[buffer(1)]],
+    device const half4* x_h4 [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant GemvParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int row0 = (int(gid) * 8 + int(warp)) * 2;
+    if (row0 >= p.M) return;
+    int n16 = p.K >> 4, ng = p.K >> 7;
+    float bias = (p.per_slot_x != 0) ? 0.0f : 0.5f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    bool has1 = (row0 + 1 < p.M);
+    for (int idx = int(lane); idx < n16; idx += 32) {
+        half4 x0 = x_h4[idx * 4 + 0], x1 = x_h4[idx * 4 + 1], x2 = x_h4[idx * 4 + 2], x3 = x_h4[idx * 4 + 3];
+        float xs = (bias == 0.0f) ? 0.0f : (h4_sum(x0) + h4_sum(x1) + h4_sum(x2) + h4_sum(x3));
+        uint4 wv0 = q8[ulong(row0) * ulong(n16) + ulong(idx)];
+        float d0 = prog_dot_i4_h4(wv0.x, x0) + prog_dot_i4_h4(wv0.y, x1) + prog_dot_i4_h4(wv0.z, x2) + prog_dot_i4_h4(wv0.w, x3);
+        acc0 = fma(float(s0[ulong(row0) * ulong(ng) + ulong(idx >> 3)]), fma(bias, xs, d0), acc0);
+        if (has1) {
+            uint4 wv1 = q8[ulong(row0 + 1) * ulong(n16) + ulong(idx)];
+            float d1 = prog_dot_i4_h4(wv1.x, x0) + prog_dot_i4_h4(wv1.y, x1) + prog_dot_i4_h4(wv1.z, x2) + prog_dot_i4_h4(wv1.w, x3);
+            acc1 = fma(float(s0[ulong(row0 + 1) * ulong(ng) + ulong(idx >> 3)]), fma(bias, xs, d1), acc1);
+        }
+    }
+    acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
+    if (lane == 0) { out[row0] = half(acc0); if (has1) out[row0 + 1] = half(acc1); }
 }

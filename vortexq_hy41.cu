@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "qwen_pretok.h"
+#include "vortexq_progressive.cuh"
 
 #define CUDA_CHECK(call)                                                                  \
     do {                                                                                  \
@@ -602,7 +603,8 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_kernel(
     int expert = topk_ids[slot];
     ExpMeta meta = ((const ExpMeta*)raw_base)[expert];
     const uint8_t* ep = raw_base + meta.byte_off;
-    int bqt = (int)(meta.qtype & ~TYPE_U8_BIT);
+    bool prog_symm = (meta.qtype & vxq_prog::TYPE_PROG_SYMM_BIT) != 0;
+    int bqt = (int)(meta.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT));
 
     if (bqt == TYPE_VQ15) {
         sm_cb8[tid] = __ldg(cb8_i2 + tid);
@@ -764,6 +766,96 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_kernel(
             int d1 = dp4a(w1.x, xv.x, dp4a(w1.y, xv.y, dp4a(w1.z, xv.z, dp4a(w1.w, xv.w, 0))));
             acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, (float)d0, acc0);
             acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, (float)d1, acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        out_scale = 1.0f;
+        int n32 = K >> 5;
+        float neg_bias = prog_symm ? -112.5f : -112.0f;
+        const half* s0_p = (const half*)ep;
+        const uint32_t* p0_p = (const uint32_t*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const uint32_t* rp0 = p0_p + (size_t)row0 * (size_t)n32 * 3;
+        const uint32_t* rp1 = rp0 + (size_t)n32 * 3;
+        for (int i32 = lane; i32 < n32; i32 += 32) {
+            int4 xa = __ldg(x4 + i32 * 2 + 0), xb = __ldg(x4 + i32 * 2 + 1);
+            float xsc = __ldg(xsc_p + (i32 >> 3));
+            uint32_t v0, v1, v2, v3, v4, v5, v6, v7, w0, w1, w2, w3, w4, w5, w6, w7;
+            vxq_prog::unpack_p0_32(__ldg(rp0 + i32 * 3 + 0), __ldg(rp0 + i32 * 3 + 1), __ldg(rp0 + i32 * 3 + 2),
+                                   v0, v1, v2, v3, v4, v5, v6, v7);
+            vxq_prog::unpack_p0_32(__ldg(rp1 + i32 * 3 + 0), __ldg(rp1 + i32 * 3 + 1), __ldg(rp1 + i32 * 3 + 2),
+                                   w0, w1, w2, w3, w4, w5, w6, w7);
+            int xsum = dp4a(0x01010101, xa.x, dp4a(0x01010101, xa.y, dp4a(0x01010101, xa.z, dp4a(0x01010101, xa.w,
+                       dp4a(0x01010101, xb.x, dp4a(0x01010101, xb.y, dp4a(0x01010101, xb.z, dp4a(0x01010101, xb.w, 0))))))));
+            int d0 = dp4a((int)v0, xa.x, dp4a((int)v1, xa.y, dp4a((int)v2, xa.z, dp4a((int)v3, xa.w,
+                     dp4a((int)v4, xb.x, dp4a((int)v5, xb.y, dp4a((int)v6, xb.z, dp4a((int)v7, xb.w, 0))))))));
+            int d1 = dp4a((int)w0, xa.x, dp4a((int)w1, xa.y, dp4a((int)w2, xa.z, dp4a((int)w3, xa.w,
+                     dp4a((int)w4, xb.x, dp4a((int)w5, xb.y, dp4a((int)w6, xb.z, dp4a((int)w7, xb.w, 0))))))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (i32 >> 2))) * xsc, fmaf(32.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (i32 >> 2))) * xsc, fmaf(32.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -120.5f : -120.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int2* rq0 = q4_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int2 p0v = __ldg(rq0 + idx), p1v = __ldg(rq0 + n_u32 + idx);
+            uint32_t u0a = (uint32_t)p0v.x & 0x0F0F0F0Fu, u0b = ((uint32_t)p0v.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t u0c = (uint32_t)p0v.y & 0x0F0F0F0Fu, u0d = ((uint32_t)p0v.y >> 4) & 0x0F0F0F0Fu;
+            uint32_t u1a = (uint32_t)p1v.x & 0x0F0F0F0Fu, u1b = ((uint32_t)p1v.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t u1c = (uint32_t)p1v.y & 0x0F0F0F0Fu, u1d = ((uint32_t)p1v.y >> 4) & 0x0F0F0F0Fu;
+            int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            int d0 = dp4a((int)u0a, xv.x, dp4a((int)u0b, xv.y, dp4a((int)u0c, xv.z, dp4a((int)u0d, xv.w, 0))));
+            int d1 = dp4a((int)u1a, xv.x, dp4a((int)u1b, xv.y, dp4a((int)u1c, xv.z, dp4a((int)u1d, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(16.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(16.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -126.5f : -126.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const uint32_t* p2_p = (const uint32_t*)((const uint8_t*)q4_p + (size_t)M * (K >> 1));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int2* rq0 = q4_p + (size_t)row0 * n_u32;
+        const uint32_t* rp2 = p2_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int2 p0v = __ldg(rq0 + idx), p1v = __ldg(rq0 + n_u32 + idx);
+            uint32_t w2_0 = __ldg(rp2 + idx), w2_1 = __ldg(rp2 + n_u32 + idx);
+            uint32_t u0a, u0b, u0c, u0d, u1a, u1b, u1c, u1d;
+            vxq_prog::unpack_q6_16((uint32_t)p0v.x, (uint32_t)p0v.y, w2_0, u0a, u0b, u0c, u0d);
+            vxq_prog::unpack_q6_16((uint32_t)p1v.x, (uint32_t)p1v.y, w2_1, u1a, u1b, u1c, u1d);
+            int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            int d0 = dp4a((int)u0a, xv.x, dp4a((int)u0b, xv.y, dp4a((int)u0c, xv.z, dp4a((int)u0d, xv.w, 0))));
+            int d1 = dp4a((int)u1a, xv.x, dp4a((int)u1b, xv.y, dp4a((int)u1c, xv.z, dp4a((int)u1d, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(4.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(4.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float bias = prog_symm ? 0.0f : 0.5f;
+        const half* s0_p = (const half*)ep;
+        const int4* q_p = (const int4*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int4* rq0 = q_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int4 w0 = __ldg(rq0 + idx), w1 = __ldg(rq0 + n_u32 + idx);
+            int d0 = dp4a(w0.x, xv.x, dp4a(w0.y, xv.y, dp4a(w0.z, xv.z, dp4a(w0.w, xv.w, 0))));
+            int d1 = dp4a(w1.x, xv.x, dp4a(w1.y, xv.y, dp4a(w1.z, xv.z, dp4a(w1.w, xv.w, 0))));
+            int xsum = prog_symm ? 0 : dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(bias, (float)xsum, (float)d0), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(bias, (float)xsum, (float)d1), acc1);
         }
     } else if (bqt == TYPE_BF16) {
         out_scale = 1.0f;
@@ -1315,10 +1407,14 @@ __global__ void add_vec_kernel(const half* __restrict__ a, const half* __restric
 struct Q8Mat {
     int M = 0, K = 0;
     bool is_q4 = false;
+    int prog_bits = 0;       // 0 = legacy Q8/Q4, 3/4/6/8 = progressive mid-riser/lossless
+    bool prog_symm = false;  // true = lossless symmetric grid (u-128)*s
     const half* s0 = nullptr;
     const int4* q = nullptr;
     const int2* q4 = nullptr;
-    bool valid() const { return q != nullptr || q4 != nullptr; }
+    const uint32_t* p0 = nullptr;  // TYPE_PROG_Q3 packed 3-bit planes
+    const uint32_t* p2 = nullptr;  // TYPE_PROG_Q6 bottom 2-bit planes
+    bool valid() const { return q != nullptr || q4 != nullptr || p0 != nullptr; }
 };
 
 struct FP16Mat {
@@ -1552,6 +1648,11 @@ struct Hy41Model {
         while (struct dirent* de = readdir(dp)) {
             std::string fn = de->d_name;
             if (fn.size() < 4 || fn.substr(fn.size() - 4) != ".vxq") continue;
+            // Skip companion progressive plane-delta files (auto-opened next to .p0_q3.vxq)
+            if (fn.size() > 10 &&
+                (fn.compare(fn.size() - 10, 10, ".p1_q4.vxq") == 0 ||
+                 fn.compare(fn.size() - 10, 10, ".p2_q6.vxq") == 0 ||
+                 fn.compare(fn.size() - 10, 10, ".p3_q8.vxq") == 0)) continue;
             if (!match_prefix.empty()) {
                 if (fn.rfind(match_prefix, 0) == 0) all_vxq.push_back(dir_path + "/" + fn);
                 continue;
@@ -1591,7 +1692,8 @@ struct Hy41Model {
         return all_vxq.empty() ? std::vector<std::string>{input_path} : all_vxq;
     }
 
-    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true, bool load_dfly = true, bool q4_dense = true) {
+    void load(const std::vector<std::string>& shard_paths, bool q8_gate = true, bool load_dfly = true, bool q4_dense = true,
+              const vxq_prog::ProgressiveConfig& prog_cfg = {}) {
         use_q8_gate = q8_gate;
         use_q4_dense = q4_dense;
         auto t0 = std::chrono::steady_clock::now();
@@ -1621,6 +1723,18 @@ struct Hy41Model {
             CUDA_CHECK(cudaMalloc(&d_gate_tmp, d_gate_tmp_bytes));
         }
 
+        // Reusable GPU staging buffers for progressive bit-plane merging (allocated on demand)
+        uint8_t* d_prog_stage[4] = {nullptr, nullptr, nullptr, nullptr};
+        size_t d_prog_stage_cap[4] = {0, 0, 0, 0};
+        auto ensure_prog_stage = [&](int pid, size_t need) -> uint8_t* {
+            if (need > d_prog_stage_cap[pid]) {
+                if (d_prog_stage[pid]) cudaFree(d_prog_stage[pid]);
+                CUDA_CHECK(cudaMalloc(&d_prog_stage[pid], need));
+                d_prog_stage_cap[pid] = need;
+            }
+            return d_prog_stage[pid];
+        };
+
         auto stream_file_to_gpu = [&](int fd, off_t file_off, size_t nbytes, void* gpu_dst) {
             uint8_t* dst = (uint8_t*)gpu_dst;
             size_t done = 0;
@@ -1635,6 +1749,9 @@ struct Hy41Model {
                 done += chunk;
             }
         };
+
+        // Cached host signs for FNV-1a checksum verification of progressive companion planes
+        float h_signs[256] = {};
 
         for (size_t si = 0; si < shard_paths.size(); ++si) {
             auto st0 = std::chrono::steady_clock::now();
@@ -1657,6 +1774,7 @@ struct Hy41Model {
                 const uint16_t* cb4_raw = (const uint16_t*)(cb_buf.data());
                 const float* signs_raw  = (const float*)(cb_buf.data() + 2048);
                 const uint16_t* cb8_raw = (const uint16_t*)(cb_buf.data() + 2048 + 1024);
+                memcpy(h_signs, signs_raw, sizeof(h_signs));
 
                 std::vector<float> cb4_f(256 * 4), cb8_f(256 * 8);
                 float cb4_max = 1e-6f, cb8_max = 1e-6f;
@@ -1711,6 +1829,118 @@ struct Hy41Model {
             pread_all(fd, djson.data(), (size_t)dlen, (off_t)(h.dir_offset + 8));
             auto entries = parse_dir_json(djson);
 
+            // Auto-discover companion progressive planes (.p1_q4, .p2_q6, .p3_q8) next to .p0_q3.vxq
+            vxq_prog::ProgressivePlaneSet pset;
+            if (vxq_prog::ProgressivePlaneSet::has_p0_suffix(path)) {
+                uint64_t ck = vxq_prog::fnv1a64_update(vxq_prog::FNV1A64_INIT, h_signs, sizeof(h_signs));
+                for (const auto& m : entries) {
+                    if (vxq_prog::is_prog_qtype(m.qtype) || vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                        ck = vxq_prog::fnv1a64_tensor_meta(ck, m.name, (uint32_t)m.rows, (uint32_t)m.cols);
+                    }
+                }
+                pset.open_companions(path, ck);
+                fprintf(stderr, "[hy41-prog] Shard %zu: progressive bit-sliced (max available = Q%d)\n",
+                        si + 1, pset.max_avail_bits);
+            }
+
+            // Precompute per-layer expert salience from router gate weights + bias if progressive MoE is present
+            std::unordered_map<int, std::vector<float>> layer_salience;
+            if (pset.is_progressive) {
+                std::unordered_map<std::string, const TensorMeta*> by_name;
+                for (const auto& m : entries) by_name[m.name] = &m;
+                for (int li = 0; li < HY_LAYERS; ++li) {
+                    auto it_g = by_name.find("L" + std::to_string(li) + ".mlp.gate.weight");
+                    if (it_g == by_name.end()) continue;
+                    const TensorMeta& mg = *it_g->second;
+                    std::vector<uint16_t> gw((size_t)mg.rows * mg.cols);
+                    pread_all(fd, gw.data(), gw.size() * 2, (off_t)mg.offset);
+                    std::vector<float> sal(mg.rows, 1.0f);
+                    for (int e = 0; e < mg.rows; ++e) {
+                        double sq = 0.0;
+                        for (int k = 0; k < mg.cols; ++k) {
+                            half hv; memcpy(&hv, &gw[(size_t)e * mg.cols + k], 2);
+                            float fv = __half2float(hv);
+                            sq += (double)fv * fv;
+                        }
+                        sal[e] = (float)std::sqrt(sq);
+                    }
+                    auto it_b = by_name.find("L" + std::to_string(li) + ".mlp.gate.e_score_correction_bias");
+                    if (it_b != by_name.end()) {
+                        std::vector<float> bv(mg.rows);
+                        pread_all(fd, bv.data(), bv.size() * sizeof(float), (off_t)it_b->second->offset);
+                        for (int e = 0; e < mg.rows; ++e) {
+                            float c = std::max(-10.0f, std::min(10.0f, bv[e]));
+                            sal[e] *= 1.0f / (1.0f + std::exp(-c));
+                        }
+                    }
+                    layer_salience[li] = std::move(sal);
+                }
+            }
+
+            // Decide bit-width per progressive tensor & per-expert plan for TYPE_MOE_PROG
+            std::unordered_map<std::string, int> prog_tensor_bits;
+            std::unordered_map<std::string, std::vector<int>> prog_moe_plans;
+            auto is_kvb_name = [](const std::string& name) {
+                return name.size() >= 22 && name.compare(name.size() - 22, 22, "self_attn.kv_b_proj.weight") == 0;
+            };
+            if (pset.is_progressive) {
+                size_t shard_budget = (prog_cfg.vram_budget_gb > 0.0)
+                    ? (size_t)((prog_cfg.vram_budget_gb * 1024.0 * 1024.0 * 1024.0) / (double)shard_paths.size())
+                    : 0;
+                if (shard_budget > 0) {
+                    // Build global budget target list for this shard
+                    size_t fixed_b = 0;
+                    std::vector<vxq_prog::BudgetTarget> tgts;
+                    struct MapRef { std::string name; int exp_idx; size_t tgt_idx; };
+                    std::vector<MapRef> refs;
+                    for (const auto& m : entries) {
+                        if (!is_kept_tensor(m.name, load_dfly)) continue;
+                        if (vxq_prog::is_prog_qtype(m.qtype)) {
+                            int prio = (m.name == "lm_head" || m.name == "embed_tokens") ? 0 : 1;
+                            refs.push_back({m.name, -1, tgts.size()});
+                            tgts.push_back({m.rows, m.cols, prio, 1.0f, 3});
+                        } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                            int li = (m.name[0] == 'L') ? std::atoi(m.name.c_str() + 1) : -1;
+                            const float* sal = layer_salience.count(li) ? layer_salience[li].data() : nullptr;
+                            int m_e = m.rows / HY_EXPERTS;
+                            for (int e = 0; e < HY_EXPERTS; ++e) {
+                                refs.push_back({m.name, e, tgts.size()});
+                                tgts.push_back({m_e, m.cols, 2, sal ? sal[e] : 1.0f, 3});
+                            }
+                        } else {
+                            fixed_b += (size_t)m.nbytes;
+                        }
+                    }
+                    vxq_prog::solve_vram_budget(tgts, fixed_b, shard_budget, pset.max_avail_bits);
+                    for (const auto& r : refs) {
+                        if (r.exp_idx < 0) {
+                            prog_tensor_bits[r.name] = tgts[r.tgt_idx].assigned_bits;
+                        } else {
+                            auto& vec = prog_moe_plans[r.name];
+                            if ((int)vec.size() != HY_EXPERTS) vec.assign(HY_EXPERTS, 3);
+                            vec[r.exp_idx] = tgts[r.tgt_idx].assigned_bits;
+                        }
+                    }
+                } else {
+                    int def_b = vxq_prog::clamp_prog_bits(prog_cfg.default_bits, pset.max_avail_bits);
+                    int den_b = vxq_prog::clamp_prog_bits(prog_cfg.dense_bits > 0 ? prog_cfg.dense_bits : def_b, pset.max_avail_bits);
+                    int lm_b  = vxq_prog::clamp_prog_bits(prog_cfg.lm_head_bits > 0 ? prog_cfg.lm_head_bits : den_b, pset.max_avail_bits);
+                    int emb_b = vxq_prog::clamp_prog_bits(prog_cfg.embed_bits > 0 ? prog_cfg.embed_bits : den_b, pset.max_avail_bits);
+                    for (const auto& m : entries) {
+                        if (!is_kept_tensor(m.name, load_dfly)) continue;
+                        if (vxq_prog::is_prog_qtype(m.qtype)) {
+                            if (m.name == "lm_head") prog_tensor_bits[m.name] = lm_b;
+                            else if (m.name == "embed_tokens") prog_tensor_bits[m.name] = emb_b;
+                            else prog_tensor_bits[m.name] = den_b;
+                        } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                            int li = (m.name[0] == 'L') ? std::atoi(m.name.c_str() + 1) : -1;
+                            const float* sal = layer_salience.count(li) ? layer_salience[li].data() : nullptr;
+                            prog_moe_plans[m.name] = vxq_prog::plan_moe_expert_bits(HY_EXPERTS, sal, prog_cfg, pset.max_avail_bits);
+                        }
+                    }
+                }
+            }
+
             std::vector<const TensorMeta*> kept;
             kept.reserve(entries.size());
             size_t arena_bytes = 0;
@@ -1718,7 +1948,23 @@ struct Hy41Model {
                 if (!is_kept_tensor(m.name, load_dfly)) continue;
                 kept.push_back(&m);
                 size_t sz = (size_t)m.nbytes;
-                if (is_quantized_gate(m, use_q8_gate)) {
+                if (vxq_prog::is_prog_qtype(m.qtype)) {
+                    int tb = prog_tensor_bits.count(m.name) ? prog_tensor_bits[m.name] : pset.max_avail_bits;
+                    // kv_b_proj and embed_tokens expand to signed int8 Q8 layout for specialized MLA/embed kernels
+                    if (is_kvb_name(m.name) || m.name == "embed_tokens") {
+                        sz = q8_nbytes(m.rows, m.cols);
+                    } else {
+                        sz = vxq_prog::gpu_mat_nbytes(m.rows, m.cols, tb);
+                    }
+                } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                    const auto& pl = prog_moe_plans[m.name];
+                    int m_e = m.rows / HY_EXPERTS;
+                    size_t tot = ((size_t)HY_EXPERTS * sizeof(ExpMeta) + 63ULL) & ~63ULL;
+                    for (int e = 0; e < HY_EXPERTS; ++e) {
+                        tot += (vxq_prog::gpu_mat_nbytes(m_e, m.cols, pl[e]) + 63ULL) & ~63ULL;
+                    }
+                    sz = tot;
+                } else if (is_quantized_gate(m, use_q8_gate)) {
                     sz = use_q4_dense ? q4_nbytes(m.rows, m.cols) : q8_nbytes(m.rows, m.cols);
                 } else if (is_quantized_lc_out(m)) {
                     sz = q8_nbytes(m.rows, m.cols);
@@ -1747,12 +1993,64 @@ struct Hy41Model {
                 return gp;
             };
 
+            auto stage_prog_planes = [&](const std::string& name, int rows, int cols,
+                                         off_t p0_off, size_t p0_sz,
+                                         int target_bits, uint8_t* out_ptrs[4],
+                                         size_t expert_byte_off_p1 = 0, size_t expert_byte_off_p2 = 0, size_t expert_byte_off_p3 = 0) {
+                out_ptrs[0] = ensure_prog_stage(0, p0_sz);
+                stream_file_to_gpu(fd, p0_off, p0_sz, out_ptrs[0]);
+                out_ptrs[1] = out_ptrs[2] = out_ptrs[3] = nullptr;
+                int np = pset.planes_needed(target_bits);
+                size_t exp_offs[4] = {0, expert_byte_off_p1, expert_byte_off_p2, expert_byte_off_p3};
+                for (int pid = 1; pid < np; ++pid) {
+                    const auto& pe = pset.dirs[pid].at(name);
+                    size_t psz = vxq_prog::plane_payload_nbytes(rows, cols, pid);
+                    out_ptrs[pid] = ensure_prog_stage(pid, psz);
+                    stream_file_to_gpu(pset.fds[pid], (off_t)(pe.offset + exp_offs[pid]), psz, out_ptrs[pid]);
+                }
+            };
+
             auto bind_q8 = [&](Q8Mat& dst, const TensorMeta& m) {
+                if (vxq_prog::is_prog_qtype(m.qtype)) {
+                    int tb = prog_tensor_bits.count(m.name) ? prog_tensor_bits[m.name] : pset.max_avail_bits;
+                    bool symm = vxq_prog::is_prog_symm(m.qtype);
+                    dst.M = m.rows; dst.K = m.cols;
+                    dst.is_q4 = false;
+                    uint8_t* stg[4] = {};
+                    stage_prog_planes(m.name, m.rows, m.cols, (off_t)m.offset, (size_t)m.nbytes, tb, stg);
+                    size_t sb = vxq_prog::s0_nbytes(m.rows, m.cols);
+                    if (is_kvb_name(m.name)) {
+                        // Expand to signed int8 so absorbed MLA kernels work natively at any bit-width!
+                        uint8_t* gp = alloc_in_arena(q8_nbytes(m.rows, m.cols));
+                        vxq_prog::launch_gpu_expand_to_i8(m.rows, m.cols, tb, stg[0], stg[1], stg[2], stg[3], gp, load_stream);
+                        dst.prog_bits = 0; dst.prog_symm = symm;
+                        dst.s0 = (const half*)gp;
+                        dst.q  = (const int4*)(gp + sb);
+                        dst.q4 = nullptr; dst.p0 = nullptr; dst.p2 = nullptr;
+                    } else {
+                        size_t gsz = vxq_prog::gpu_mat_nbytes(m.rows, m.cols, tb);
+                        uint8_t* gp = alloc_in_arena(gsz);
+                        vxq_prog::launch_gpu_assemble_matrix(m.rows, m.cols, tb, stg[0], stg[1], stg[2], stg[3], gp, load_stream);
+                        dst.prog_bits = tb; dst.prog_symm = symm;
+                        dst.s0 = (const half*)gp;
+                        dst.q = nullptr; dst.q4 = nullptr; dst.p0 = nullptr; dst.p2 = nullptr;
+                        if (tb <= 3) dst.p0 = (const uint32_t*)(gp + sb);
+                        else if (tb <= 4) dst.q4 = (const int2*)(gp + sb);
+                        else if (tb <= 6) {
+                            dst.q4 = (const int2*)(gp + sb);
+                            dst.p2 = (const uint32_t*)(gp + sb + (size_t)m.rows * (m.cols / 2));
+                        } else {
+                            dst.q = (const int4*)(gp + sb);
+                        }
+                    }
+                    return;
+                }
                 if (m.qtype != TYPE_Q8) {
-                    fprintf(stderr, "Expected TYPE_Q8 for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
+                    fprintf(stderr, "Expected TYPE_Q8 or TYPE_PROG_Q3 for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
                     exit(1);
                 }
                 dst.M = m.rows; dst.K = m.cols;
+                dst.prog_bits = 0; dst.prog_symm = false; dst.p0 = nullptr; dst.p2 = nullptr;
                 if (is_q4_dense_tensor(m, use_q4_dense)) {
                     if (m.nbytes > d_gate_tmp_bytes) {
                         fprintf(stderr, "Q4 conversion scratch too small for %s (%llu bytes)\n",
@@ -1832,8 +2130,40 @@ struct Hy41Model {
                 return (const float*)upload_tensor(m);
             };
             auto bind_moe = [&](const TensorMeta& m) -> const uint8_t* {
+                if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                    const auto& pl = prog_moe_plans.at(m.name);
+                    bool symm = vxq_prog::is_prog_symm(m.qtype);
+                    int m_e = m.rows / HY_EXPERTS;
+                    size_t exp_p0_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 0);
+                    size_t exp_p1_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 1);
+                    size_t exp_p2_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 2);
+                    size_t exp_p3_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 3);
+
+                    std::vector<ExpMeta> h_meta(HY_EXPERTS);
+                    size_t cur_off = ((size_t)HY_EXPERTS * sizeof(ExpMeta) + 63ULL) & ~63ULL;
+                    for (int e = 0; e < HY_EXPERTS; ++e) {
+                        h_meta[e].byte_off = cur_off;
+                        h_meta[e].qtype = (uint32_t)vxq_prog::bits_to_prog_qtype(pl[e], symm);
+                        h_meta[e].pad = 0;
+                        cur_off += (vxq_prog::gpu_mat_nbytes(m_e, m.cols, pl[e]) + 63ULL) & ~63ULL;
+                    }
+                    uint8_t* gp = alloc_in_arena(cur_off);
+                    CUDA_CHECK(cudaMemcpyAsync(gp, h_meta.data(), h_meta.size() * sizeof(ExpMeta), cudaMemcpyHostToDevice, load_stream));
+                    for (int e = 0; e < HY_EXPERTS; ++e) {
+                        uint8_t* stg[4] = {};
+                        stage_prog_planes(
+                            m.name, m_e, m.cols,
+                            (off_t)(m.offset + (uint64_t)e * exp_p0_sz), exp_p0_sz,
+                            pl[e], stg,
+                            (size_t)e * exp_p1_sz, (size_t)e * exp_p2_sz, (size_t)e * exp_p3_sz);
+                        vxq_prog::launch_gpu_assemble_matrix(
+                            m_e, m.cols, pl[e], stg[0], stg[1], stg[2], stg[3],
+                            gp + h_meta[e].byte_off, load_stream);
+                    }
+                    return (const uint8_t*)gp;
+                }
                 if (m.qtype != TYPE_MOE_MIXED) {
-                    fprintf(stderr, "Expected TYPE_MOE_MIXED for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
+                    fprintf(stderr, "Expected TYPE_MOE_MIXED or TYPE_MOE_PROG for %s, got qtype=%d\n", m.name.c_str(), m.qtype);
                     exit(1);
                 }
                 return (const uint8_t*)upload_tensor(m);
@@ -1842,13 +2172,24 @@ struct Hy41Model {
             for (const TensorMeta* mp : kept) {
                 const TensorMeta& m = *mp;
                 if (m.name == "embed_tokens") {
-                    embed_qtype = m.qtype;
-                    uint8_t* gp = upload_tensor(m);
-                    if (m.qtype == TYPE_Q8) {
+                    if (vxq_prog::is_prog_qtype(m.qtype)) {
+                        int tb = prog_tensor_bits.count(m.name) ? prog_tensor_bits[m.name] : pset.max_avail_bits;
+                        uint8_t* stg[4] = {};
+                        stage_prog_planes(m.name, m.rows, m.cols, (off_t)m.offset, (size_t)m.nbytes, tb, stg);
+                        uint8_t* gp = alloc_in_arena(q8_nbytes(m.rows, m.cols));
+                        vxq_prog::launch_gpu_expand_to_i8(m.rows, m.cols, tb, stg[0], stg[1], stg[2], stg[3], gp, load_stream);
+                        embed_qtype = TYPE_Q8;
                         embed_s0 = (const half*)gp;
                         embed_q  = (const int8_t*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
-                    } else if (m.qtype == TYPE_BF16) {
-                        embed_bf16 = (const uint16_t*)gp;
+                    } else {
+                        embed_qtype = m.qtype;
+                        uint8_t* gp = upload_tensor(m);
+                        if (m.qtype == TYPE_Q8) {
+                            embed_s0 = (const half*)gp;
+                            embed_q  = (const int8_t*)(gp + (size_t)m.rows * (m.cols / GROUP_SIZE) * sizeof(half));
+                        } else if (m.qtype == TYPE_BF16) {
+                            embed_bf16 = (const uint16_t*)gp;
+                        }
                     }
                 } else if (m.name == "lm_head") {
                     bind_q8(lm_head, m);
@@ -1953,6 +2294,7 @@ struct Hy41Model {
         }
 
         if (d_gate_tmp) cudaFree(d_gate_tmp);
+        for (int pid = 0; pid < 4; ++pid) if (d_prog_stage[pid]) cudaFree(d_prog_stage[pid]);
         cudaEventDestroy(stage_ev[0]);
         cudaEventDestroy(stage_ev[1]);
         cudaStreamDestroy(load_stream);
@@ -2243,7 +2585,15 @@ struct Hy41State {
 template <int NB>
 static inline void launch_q8_batch(const Q8Mat& w, const int2* x_i8, const float* x_sc, half* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    if (w.is_q4) {
+    if (w.prog_bits == 3) {
+        vxq_prog::prog_q3_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.p0, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 4) {
+        vxq_prog::prog_q4_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 6) {
+        vxq_prog::prog_q6_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q4, w.p2, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 8) {
+        vxq_prog::prog_q8_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    } else if (w.is_q4) {
         q4_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
     } else {
         q8_dp4a_gemm_kernel<half, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
@@ -2253,7 +2603,15 @@ static inline void launch_q8_batch(const Q8Mat& w, const int2* x_i8, const float
 template <int NB>
 static inline void launch_q8_batch_f32(const Q8Mat& w, const int2* x_i8, const float* x_sc, float* out, cudaStream_t s) {
     int blocks = (w.M + 15) / 16;
-    if (w.is_q4) {
+    if (w.prog_bits == 3) {
+        vxq_prog::prog_q3_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.p0, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 4) {
+        vxq_prog::prog_q4_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 6) {
+        vxq_prog::prog_q6_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q4, w.p2, (const int4*)x_i8, x_sc, out);
+    } else if (w.prog_bits == 8) {
+        vxq_prog::prog_q8_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.prog_symm, w.s0, w.q, (const int4*)x_i8, x_sc, out);
+    } else if (w.is_q4) {
         q4_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q4, (const int4*)x_i8, x_sc, out);
     } else {
         q8_dp4a_gemm_kernel<float, NB><<<blocks, 256, 0, s>>>(w.M, w.K, w.s0, w.q, (const int4*)x_i8, x_sc, out);
@@ -2534,6 +2892,13 @@ int main(int argc, char** argv) {
                 "  --seed <n>      RNG seed (default: 42)\n"
                 "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q4/Q8\n"
                 "  --q8-dense      Keep dense linear layers in Q8 instead of on-the-fly Q4\n"
+                "  --bits <3|4|6|8>          Progressive bit-sliced target precision (auto = highest plane on disk)\n"
+                "  --dense-bits <3|4|6|8>    Override progressive bits for dense attention/FFN layers\n"
+                "  --lm-head-bits <3|4|6|8>  Override progressive bits for lm_head\n"
+                "  --moe-hot-bits <3|4|6|8>  Progressive bits for hot MoE experts\n"
+                "  --moe-cold-bits <3|4|6|8> Progressive bits for cold MoE experts\n"
+                "  --moe-hot-frac <f>        Fraction of MoE experts treated as hot (default: 0.25)\n"
+                "  --vram-budget-gb <GB>     Dynamic VRAM budget solver (e.g. Q8 dense + Q4 hot + Q3 cold experts)\n"
                 "  --draft-k <k>   DFly2.1 drafts to verify per step: 4, 5, or 7 (default: 7)\n"
                 "  --profile       Print per-step DFly vs Target Verify GPU ms and MoE unique count\n"
                 "  --no-spec       Disable DFly2.1 parallel speculative decoding\n"
@@ -2548,6 +2913,7 @@ int main(int argc, char** argv) {
     int max_gen = 256, max_ctx = 8192, draft_k = DFLY_QWIDTH;
     float temp = 0.0f, top_p = 0.95f;
     uint32_t seed = 42;
+    vxq_prog::ProgressiveConfig prog_cfg{};
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -2561,6 +2927,13 @@ int main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc) seed = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (a == "--fp16-gate") fp16_gate = true;
         else if (a == "--q8-dense") q8_dense = true;
+        else if (a == "--bits" && i + 1 < argc) prog_cfg.default_bits = std::atoi(argv[++i]);
+        else if (a == "--dense-bits" && i + 1 < argc) prog_cfg.dense_bits = std::atoi(argv[++i]);
+        else if (a == "--lm-head-bits" && i + 1 < argc) prog_cfg.lm_head_bits = std::atoi(argv[++i]);
+        else if (a == "--moe-hot-bits" && i + 1 < argc) prog_cfg.moe_hot_bits = std::atoi(argv[++i]);
+        else if (a == "--moe-cold-bits" && i + 1 < argc) prog_cfg.moe_cold_bits = std::atoi(argv[++i]);
+        else if (a == "--moe-hot-frac" && i + 1 < argc) prog_cfg.moe_hot_frac = (float)std::atof(argv[++i]);
+        else if (a == "--vram-budget-gb" && i + 1 < argc) prog_cfg.vram_budget_gb = std::atof(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (a == "--profile") profile = true;
         else if (a == "--no-spec") no_spec = true;
@@ -2579,7 +2952,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "[hy41] Discovered %zu shard(s)\n", shards.size());
 
     Hy41Model model;
-    model.load(shards, !fp16_gate, want_dfly, !q8_dense);
+    model.load(shards, !fp16_gate, want_dfly, !q8_dense, prog_cfg);
     bool use_spec = want_dfly && model.dfly.has_dfly;
 
     Hy41State state;

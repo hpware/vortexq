@@ -30,6 +30,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "vortexq_progressive.cuh"
 
 static constexpr uint32_t TYPE_FP32 = 0;
 static constexpr uint32_t TYPE_FP16 = 1;
@@ -38,7 +39,13 @@ static constexpr uint32_t TYPE_VQ4 = 4;
 static constexpr uint32_t TYPE_VQ6 = 6;
 static constexpr uint32_t TYPE_VQ15 = 15;
 static constexpr uint32_t TYPE_MOE_MIXED = 20;
+static constexpr uint32_t TYPE_PROG_Q3 = 21;
+static constexpr uint32_t TYPE_PROG_Q4 = 22;
+static constexpr uint32_t TYPE_PROG_Q6 = 23;
+static constexpr uint32_t TYPE_PROG_Q8 = 24;
+static constexpr uint32_t TYPE_MOE_PROG = 25;
 static constexpr uint32_t TYPE_U8_BIT = 64;
+static constexpr uint32_t TYPE_PROG_SYMM_BIT = 128;
 
 static constexpr int Q4_H = 2048;
 static constexpr int Q4_HC = 4;
@@ -505,6 +512,19 @@ static QMatSlice make_qmat_slice(const TensorMeta& m, const VxqShards& shards) {
         }
     } else if (base_qt == TYPE_MOE_MIXED) {
         q.s0_off = r.off;
+    } else if (base_qt == TYPE_PROG_Q3) {
+        q.s0_off = r.off;
+        q.i0_off = r.off + s_bytes;
+    } else if (base_qt == TYPE_PROG_Q4) {
+        q.s0_off = r.off;
+        q.i0_off = r.off + s_bytes;
+    } else if (base_qt == TYPE_PROG_Q6) {
+        q.s0_off = r.off;
+        q.i0_off = r.off + s_bytes;
+        q.i1_off = q.i0_off + (size_t)q.rows * (q.cols / 2);
+    } else if (base_qt == TYPE_PROG_Q8) {
+        q.s0_off = r.off;
+        q.i0_off = r.off + s_bytes;
     } else if (base_qt == TYPE_VQ15) {
         size_t b_bytes = (size_t)q.rows * (q.cols / 8);
         if (is_u8) {
@@ -518,6 +538,77 @@ static QMatSlice make_qmat_slice(const TensorMeta& m, const VxqShards& shards) {
             q.i1_off = q.i0_off + b_bytes;
         }
     }
+    return q;
+}
+
+static QMatSlice assemble_prog_qmat_metal(
+    id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
+    const TensorMeta& m, const VxqShards& shards,
+    const vxq_prog::ProgressivePlaneSet& pset, int target_bits) {
+    VxqRef r = shards.ref(m);
+    bool symm = vxq_prog::is_prog_symm((int)m.qtype);
+    int tb = vxq_prog::clamp_prog_bits(target_bits, pset.max_avail_bits);
+    size_t sb = vxq_prog::s0_nbytes((int)m.rows, (int)m.cols);
+    size_t n32 = (size_t)m.rows * (size_t)(m.cols / 32);
+    QMatSlice q;
+    q.qtype = (uint32_t)vxq_prog::bits_to_prog_qtype(tb, symm);
+    q.rows = (int)m.rows;
+    q.cols = (int)m.cols;
+
+    if (tb <= 3) {
+        // Zero-copy! p0_q3.vxq is already in native GPU prog_q3_gemv_h layout!
+        q.buf = r.buf;
+        q.s0_off = r.off;
+        q.i0_off = r.off + sb;
+        return q;
+    }
+
+    size_t out_sz = vxq_prog::gpu_mat_nbytes((int)m.rows, (int)m.cols, tb);
+    id<MTLBuffer> dst = [dev newBufferWithLength:out_sz options:MTLResourceStorageModeShared];
+    memcpy([dst contents], (const uint8_t*)[r.buf contents] + r.off, sb);
+
+    id<MTLBuffer> pbuf[4] = {nil, nil, nil, nil};
+    int np = pset.planes_needed(tb);
+    for (int pid = 1; pid < np; ++pid) {
+        const auto& pe = pset.dirs[pid].at(m.name);
+        size_t psz = vxq_prog::plane_payload_nbytes((int)m.rows, (int)m.cols, pid);
+        pbuf[pid] = [dev newBufferWithLength:psz options:MTLResourceStorageModeShared];
+        vxq_prog::pread_exact(pset.fds[pid], [pbuf[pid] contents], psz, (off_t)pe.offset);
+    }
+
+    NSError* err = nil;
+    NSString* kname = (tb == 4) ? @"prog_merge_to_q4_metal" : (tb == 6) ? @"prog_merge_to_q6_metal" : @"prog_merge_to_q8_metal";
+    id<MTLFunction> fn = [lib newFunctionWithName:kname];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    uint64_t n_blk32 = (uint64_t)n32;
+    [enc setBuffer:r.buf offset:r.off + sb atIndex:0];
+    [enc setBuffer:pbuf[1] offset:0 atIndex:1];
+    if (tb == 4) {
+        [enc setBuffer:dst offset:sb atIndex:2];
+        [enc setBytes:&n_blk32 length:sizeof(n_blk32) atIndex:3];
+    } else if (tb == 6) {
+        [enc setBuffer:pbuf[2] offset:0 atIndex:2];
+        [enc setBuffer:dst offset:sb atIndex:3];
+        [enc setBuffer:dst offset:sb + (size_t)m.rows * (m.cols / 2) atIndex:4];
+        [enc setBytes:&n_blk32 length:sizeof(n_blk32) atIndex:5];
+    } else {
+        [enc setBuffer:pbuf[2] offset:0 atIndex:2];
+        [enc setBuffer:pbuf[3] offset:0 atIndex:3];
+        [enc setBuffer:dst offset:sb atIndex:4];
+        [enc setBytes:&n_blk32 length:sizeof(n_blk32) atIndex:5];
+    }
+    [enc dispatchThreads:MTLSizeMake(n32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    q.buf = dst;
+    q.s0_off = 0;
+    q.i0_off = sb;
+    q.i1_off = (tb == 6) ? (sb + (size_t)m.rows * (m.cols / 2)) : 0;
     return q;
 }
 
