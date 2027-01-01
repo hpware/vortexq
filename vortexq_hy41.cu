@@ -2532,8 +2532,9 @@ int main(int argc, char** argv) {
                 "  -t <temp>       Sampling temperature (default: 0.0 = greedy)\n"
                 "  --top-p <p>     Top-p nucleus sampling (default: 0.95)\n"
                 "  --seed <n>      RNG seed (default: 42)\n"
-                "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q4/Q8\n"
-                "  --q8-dense      Keep dense linear layers in Q8 instead of on-the-fly Q4\n"
+                "  --fp16-gate     Keep linear_gate in FP16 instead of on-the-fly Q8\n"
+                "  --q4-dense      Convert dense linear layers on-the-fly to Q4 (saves ~3 GiB RAM, slight quality loss)\n"
+                "  --q8-dense      Keep dense linear layers in full Q8 (default)\n"
                 "  --draft-k <k>   DFly2.1 drafts to verify per step: 4, 5, or 7 (default: 7)\n"
                 "  --profile       Print per-step DFly vs Target Verify GPU ms and MoE unique count\n"
                 "  --no-spec       Disable DFly2.1 parallel speculative decoding\n"
@@ -2544,7 +2545,7 @@ int main(int argc, char** argv) {
 
     std::string model_path = argv[1];
     std::string prompt = "Write a clean Python implementation of binary_search.";
-    bool use_chat = false, no_think = false, fp16_gate = false, q8_dense = false, no_spec = false, no_graph = false, profile = false;
+    bool use_chat = false, no_think = false, fp16_gate = false, q8_dense = true, no_spec = false, no_graph = false, profile = false;
     int max_gen = 256, max_ctx = 8192, draft_k = DFLY_QWIDTH;
     float temp = 0.0f, top_p = 0.95f;
     uint32_t seed = 42;
@@ -2560,6 +2561,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < argc) top_p = (float)std::atof(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) seed = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (a == "--fp16-gate") fp16_gate = true;
+        else if (a == "--q4-dense") q8_dense = false;
         else if (a == "--q8-dense") q8_dense = true;
         else if (a == "--draft-k" && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (a == "--profile") profile = true;

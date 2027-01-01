@@ -235,6 +235,108 @@ __global__ void df_embed_batch_kernel(
     for (int j = 0; j < 8; ++j) dst[j] = v[j] * signs[lane * 8 + j];
 }
 
+__global__ void df_embed_vq4_batch_kernel(
+    const int* __restrict__ tok_ids,
+    const half* __restrict__ emb_s0, const half* __restrict__ emb_s1,
+    const uint8_t* __restrict__ emb_i0, const uint8_t* __restrict__ emb_i1,
+    const half2* __restrict__ cb4_h2, const float* __restrict__ signs, float* __restrict__ out_all) {
+    int blk = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    int tid = tok_ids[b];
+    const half* rs0 = emb_s0 + (size_t)tid * (DF_H / GROUP_SIZE);
+    const half* rs1 = emb_s1 + (size_t)tid * (DF_H / GROUP_SIZE);
+    const uint8_t* ri0 = emb_i0 + (size_t)tid * (DF_H / 4);
+    const uint8_t* ri1 = emb_i1 + (size_t)tid * (DF_H / 4);
+    int g0 = (blk * 256 + lane * 8) / GROUP_SIZE;
+    float s0 = __half2float(rs0[g0]), s1 = __half2float(rs1[g0]);
+    int idx0 = (blk * 256 + lane * 8) / 4;
+    half2 a0 = cb4_h2[ri0[idx0] * 2 + 0], a1 = cb4_h2[ri0[idx0] * 2 + 1];
+    half2 b0 = cb4_h2[ri0[idx0 + 1] * 2 + 0], b1 = cb4_h2[ri0[idx0 + 1] * 2 + 1];
+    half2 c0 = cb4_h2[ri1[idx0] * 2 + 0], c1 = cb4_h2[ri1[idx0] * 2 + 1];
+    half2 d0 = cb4_h2[ri1[idx0 + 1] * 2 + 0], d1 = cb4_h2[ri1[idx0 + 1] * 2 + 1];
+    float v[8] = {
+        __half2float(a0.x) * s0 + __half2float(c0.x) * s1,
+        __half2float(a0.y) * s0 + __half2float(c0.y) * s1,
+        __half2float(a1.x) * s0 + __half2float(c1.x) * s1,
+        __half2float(a1.y) * s0 + __half2float(c1.y) * s1,
+        __half2float(b0.x) * s0 + __half2float(d0.x) * s1,
+        __half2float(b0.y) * s0 + __half2float(d0.y) * s1,
+        __half2float(b1.x) * s0 + __half2float(d1.x) * s1,
+        __half2float(b1.y) * s0 + __half2float(d1.y) * s1
+    };
+    fwht256_warp(v, lane);
+    float* dst = out_all + (size_t)b * DF_H + blk * 256 + lane * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = v[j] * signs[lane * 8 + j];
+}
+
+__global__ void df_embed_bf16_batch_kernel(
+    const int* __restrict__ tok_ids, const uint16_t* __restrict__ emb_bf16, float* __restrict__ out_all) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    int b = blockIdx.y;
+    if (col >= DF_H) return;
+    int tid = tok_ids[b];
+    uint16_t u = __ldg(emb_bf16 + (size_t)tid * DF_H + col);
+    out_all[(size_t)b * DF_H + col] = __uint_as_float((uint32_t)u << 16);
+}
+
+// Fused batched Q8 lm_head + per-CTA argmax for B <= 8 tokens (K = 2048).
+__global__ void __launch_bounds__(256) q8_dp4a_batch_argmax_stage1_kernel(
+    int B, int M,
+    const half* __restrict__ s0_all, const int4* __restrict__ q_i8,
+    const int4* __restrict__ x_i8_4_all, const float* __restrict__ x_scales_all,
+    float* __restrict__ out_val, int* __restrict__ out_idx) {
+    __shared__ int4 sm_x[8][128];
+    __shared__ float sm_xsc[8][8];
+    __shared__ float sm_mv[8][8];
+    __shared__ int sm_mi[8][8];
+
+    int tid = threadIdx.x;
+    for (int idx = tid; idx < B * 128; idx += 256) sm_x[idx >> 7][idx & 127] = x_i8_4_all[idx];
+    if (tid < B * 8) sm_xsc[tid >> 3][tid & 7] = x_scales_all[tid];
+    __syncthreads();
+
+    int warp = tid >> 5, lane = tid & 31;
+    float best_v[8];
+    int best_i[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) { best_v[b] = -1e30f; best_i[b] = 0; }
+
+    const int n_u32 = 128;
+    const int n_groups = 16;
+    int stride = gridDim.x * 8;
+    for (int row = blockIdx.x * 8 + warp; row < M; row += stride) {
+        const half* rs0 = s0_all + (size_t)row * n_groups;
+        const int4* rq = q_i8 + (size_t)row * n_u32;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 wv = __ldg(rq + idx);
+            float sa0 = __half2float(__ldg(rs0 + (idx >> 3)));
+            int sg = idx >> 4;
+            for (int b = 0; b < B; ++b) {
+                int4 xv = sm_x[b][idx];
+                int d = dp4a(wv.x, xv.x, dp4a(wv.y, xv.y, dp4a(wv.z, xv.z, dp4a(wv.w, xv.w, 0))));
+                acc[b] = fmaf(sa0 * sm_xsc[b][sg], (float)d, acc[b]);
+            }
+        }
+        for (int b = 0; b < B; ++b) {
+            float v = acc[b];
+            for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+            if (lane == 0 && v > best_v[b]) { best_v[b] = v; best_i[b] = row; }
+        }
+    }
+    if (lane == 0) {
+        for (int b = 0; b < B; ++b) { sm_mv[b][warp] = best_v[b]; sm_mi[b][warp] = best_i[b]; }
+    }
+    __syncthreads();
+    if (tid < B) {
+        float bv = sm_mv[tid][0];
+        int bi = sm_mi[tid][0];
+        for (int w = 1; w < 8; ++w) if (sm_mv[tid][w] > bv) { bv = sm_mv[tid][w]; bi = sm_mi[tid][w]; }
+        out_val[(size_t)tid * gridDim.x + blockIdx.x] = bv;
+        out_idx[(size_t)tid * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
 static constexpr int DF_LM_CTAS = 128;
 
 // Fused batched VQ4 lm_head + per-CTA argmax for B <= 8 tokens (K = 2048).
@@ -501,8 +603,17 @@ struct DFlash2Head {
         cudaStream_t stream, int out_drafts[7]) {
         int h_ids[DF_B] = {anchor_tok, DF_MASK_ID, DF_MASK_ID, DF_MASK_ID, DF_MASK_ID, DF_MASK_ID, DF_MASK_ID, DF_MASK_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, h_ids, DF_B * 4, cudaMemcpyHostToDevice, stream));
-        df_embed_batch_kernel<<<dim3(DF_H / 256, DF_B), 32, 0, stream>>>(
-            d_tok_ids, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, d_x);
+        int emb_bqt = d_embed.qtype & ~TYPE_U8_BIT;
+        if (emb_bqt == TYPE_BF16) {
+            df_embed_bf16_batch_kernel<<<dim3((DF_H + 255) / 256, DF_B), 256, 0, stream>>>(
+                d_tok_ids, (const uint16_t*)d_embed.raw, d_x);
+        } else if (emb_bqt == TYPE_VQ4) {
+            df_embed_vq4_batch_kernel<<<dim3(DF_H / 256, DF_B), 32, 0, stream>>>(
+                d_tok_ids, d_embed.s0, d_embed.s1, d_embed.i0, d_embed.i1, d_cb4_h2, d_signs, d_x);
+        } else {
+            df_embed_batch_kernel<<<dim3(DF_H / 256, DF_B), 32, 0, stream>>>(
+                d_tok_ids, d_embed.s0, d_embed.i0, d_cb4_h2, d_signs, d_x);
+        }
 
         int ctx_end = ctx_len;
         int ctx_start = std::max(0, ctx_end - DF_WIN);
@@ -548,10 +659,27 @@ struct DFlash2Head {
         int V = d_lm_head.rows;
         rht256_i8_batch_kernel<<<dim3(DF_H / 256, DF_B - 1), 32, 0, stream>>>(
             d_xn + DF_H, DF_H, d_signs, d_i8, d_sc);
-        vq4_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, stream>>>(
-            DF_B - 1, V, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-            main_cb4_i1, main_cb4_scale, (const int4*)d_i8, d_sc, d_lm_am_v, d_lm_am_i);
-        df_batch_argmax_stage2_kernel<<<DF_B - 1, 128, 0, stream>>>(d_lm_am_v, d_lm_am_i, DF_LM_CTAS, d_lm_toks);
+        int lm_bqt = d_lm_head.qtype & ~TYPE_U8_BIT;
+        if (lm_bqt == TYPE_Q8) {
+            q8_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, stream>>>(
+                DF_B - 1, V, d_lm_head.s0, (const int4*)d_lm_head.i0,
+                (const int4*)d_i8, d_sc, d_lm_am_v, d_lm_am_i);
+            df_batch_argmax_stage2_kernel<<<DF_B - 1, 128, 0, stream>>>(d_lm_am_v, d_lm_am_i, DF_LM_CTAS, d_lm_toks);
+        } else if (lm_bqt == TYPE_VQ4) {
+            vq4_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, stream>>>(
+                DF_B - 1, V, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
+                main_cb4_i1, main_cb4_scale, (const int4*)d_i8, d_sc, d_lm_am_v, d_lm_am_i);
+            df_batch_argmax_stage2_kernel<<<DF_B - 1, 128, 0, stream>>>(d_lm_am_v, d_lm_am_i, DF_LM_CTAS, d_lm_toks);
+        } else {
+            // Generic fallback for TYPE_VQ6 / TYPE_BF16 lm_head
+            for (int b = 0; b < DF_B - 1; ++b) {
+                launch_lmhead(d_lm_head, V, main_cb4_i1, main_cb4_scale,
+                              (const int4*)(d_i8 + (size_t)b * (DF_H / 8)), d_sc + (size_t)b * (DF_H / 256),
+                              d_logits, stream);
+                argmax_stage1_kernel<<<128, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
+                argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_lm_toks + b);
+            }
+        }
         CUDA_CHECK(cudaMemcpyAsync(out_drafts, d_lm_toks, (DF_B - 1) * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
