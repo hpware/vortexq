@@ -1793,14 +1793,19 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, TensorMeta> tmap;
     for (auto& m : metas) tmap[m.name] = m;
 
+    bool mixed_offload = false;
+    if (vq6_on && tmap.count("L0.moe.gu") && tmap.at("L0.moe.gu").qtype == TYPE_MOE_MIXED) {
+        mixed_offload = true;
+        vq6_on = false;
+    }
     if (vq6_on && (!mtp_path.empty() || !dflash_path.empty())) {
         fprintf(stderr, "[VQ6] --offload does not combine with --mtp/--dflash\n");
         return 1;
     }
-    g_qmat_host = vq6_on;  // embedding: 1 row per token -> zero-copy from host, saves 129 MiB VRAM
+    g_qmat_host = (vq6_on || mixed_offload);  // embedding: 1 row per token -> zero-copy from host
     QuantMatrix d_embed = upload_qmat(mapped, tmap.at("embed_tokens"));
     g_qmat_host = false;
-    g_qmat_host_snaps = vq6_on;
+    g_qmat_host_snaps = (vq6_on || mixed_offload);
     QuantMatrix d_lm_head = upload_qmat(mapped, tmap.at("lm_head"));
     HCWeights final_hc;
     final_hc.norm = upload_raw<float>(mapped, tmap.at("final_hc.norm"));
@@ -1856,7 +1861,7 @@ int main(int argc, char** argv) {
         lw.moe_sh_g = upload_qmat(mapped, tmap.at(p + "moe.sh_g"));
         lw.moe_sh_u = upload_qmat(mapped, tmap.at(p + "moe.sh_u"));
         lw.moe_sh_d = upload_qmat(mapped, tmap.at(p + "moe.sh_d"));
-        if (!vq6_on) {
+        if (!vq6_on && !mixed_offload) {
             lw.moe_gu = upload_qmat(mapped, tmap.at(p + "moe.gu"));
             lw.moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
         }
@@ -2639,6 +2644,49 @@ int main(int argc, char** argv) {
         if (vq6.total_disk)
             fprintf(stderr, "[VQ6] SSD tier: %d experts (%.0f MiB) read on demand from the model file, max %d/layer, host cache %.0f MiB\n",
                     vq6.total_disk, (double)vq6.disk_bytes / 1048576.0, vq6.dmax, (double)vq6.dc_bytes / 1048576.0);
+    }
+
+    if (mixed_offload) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        size_t used_now = vq6_proc_vram_bytes();
+        size_t fb_m = 0, tb_m = 0;
+        CUDA_CHECK(cudaMemGetInfo(&fb_m, &tb_m));
+        if (used_now == 0) used_now = tb_m - fb_m;
+        size_t cap = (vq6_cap_mb > 0) ? ((size_t)vq6_cap_mb << 20)
+                                      : (tb_m > (1024ULL << 20) ? tb_m - (1024ULL << 20) : tb_m);
+        size_t reserve = (size_t)std::max(vq6_reserve_mb, 256) << 20;
+        size_t budget = (cap > used_now + reserve) ? (cap - used_now - reserve) : 0;
+        size_t vram_moe = 0, host_moe = 0;
+        int n_vram_l = 0, n_host_l = 0;
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            std::string p = "L" + std::to_string(l) + ".";
+            const auto& m_gu = tmap.at(p + "moe.gu");
+            const auto& m_dn = tmap.at(p + "moe.dn");
+            size_t need = m_gu.nbytes + m_dn.nbytes;
+            if (vram_moe + need <= budget) {
+                g_qmat_host = false;
+                layers[l].moe_gu = upload_qmat(mapped, m_gu);
+                layers[l].moe_dn = upload_qmat(mapped, m_dn);
+                vram_moe += need;
+                n_vram_l++;
+            } else {
+                g_qmat_host = true;
+                layers[l].moe_gu = upload_qmat(mapped, m_gu);
+                layers[l].moe_dn = upload_qmat(mapped, m_dn);
+                host_moe += need;
+                n_host_l++;
+            }
+        }
+        g_qmat_host = false;
+        CUDA_CHECK(cudaDeviceSynchronize());
+        madvise((void*)mapped, file_size, MADV_DONTNEED);
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        size_t used_after = vq6_proc_vram_bytes();
+        if (used_after == 0) { CUDA_CHECK(cudaMemGetInfo(&fb_m, &tb_m)); used_after = tb_m - fb_m; }
+        fprintf(stderr, "[MixedOffload] fixed %.0f MiB | MoE layers: %d/%u in VRAM (%.0f MiB) + %d/%u zero-copy host RAM (%.0f MiB) | VRAM %.0f MiB (cap %zu MiB)\n",
+                (double)used_now / 1048576.0, n_vram_l, hdr.num_layers, (double)vram_moe / 1048576.0,
+                n_host_l, hdr.num_layers, (double)host_moe / 1048576.0,
+                (double)used_after / 1048576.0, cap >> 20);
     }
 
     if (serve_mode) {
