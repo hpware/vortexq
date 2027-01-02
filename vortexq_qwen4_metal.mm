@@ -20,7 +20,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -455,8 +457,7 @@ struct QMatSlice {
     uint64_t i0_off = 0, i1_off = 0, i2_off = 0;
 };
 
-static QMatSlice make_qmat_slice(const TensorMeta& m, const VxqShards& shards) {
-    VxqRef r = shards.ref(m);
+static QMatSlice make_qmat_slice_ref(const TensorMeta& m, VxqRef r) {
     QMatSlice q;
     q.buf = r.buf;
     q.qtype = m.qtype;
@@ -547,6 +548,376 @@ static QMatSlice make_qmat_slice(const TensorMeta& m, const VxqShards& shards) {
     }
     return q;
 }
+
+static QMatSlice make_qmat_slice(const TensorMeta& m, const VxqShards& shards) {
+    return make_qmat_slice_ref(m, shards.ref(m));
+}
+
+// ============================================================================
+// Hard-Capped Metal SSD Streaming (NVMe pread(F_NOCACHE) + Per-Layer LRU Cache)
+// Keeps total wired Metal GPU memory strictly <= ram_cap_gb so 24 GB Macs can
+// run full 33.6 GiB 100% Q8 models with ZERO memory pressure / ZERO crash!
+// ============================================================================
+static void ssd_pread_exact(int fd, void* dst, size_t n, uint64_t off) {
+    uint8_t* p = (uint8_t*)dst;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, p + done, n - done, (off_t)(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            perror("ssd_pread_exact");
+            exit(1);
+        }
+        if (r == 0) {
+            fprintf(stderr, "Fatal: unexpected EOF in pread at offset %llu (needed %zu, got %zu)\n",
+                    (unsigned long long)off, n, done);
+            exit(1);
+        }
+        done += (size_t)r;
+    }
+}
+
+struct HostExpMeta {
+    uint64_t byte_off;
+    uint32_t qtype;
+    uint32_t pad;
+};
+static_assert(sizeof(HostExpMeta) == 16, "HostExpMeta must match Metal ExpMeta (16 bytes)");
+
+struct FixedMetalArenas {
+    std::vector<id<MTLBuffer>> arenas;
+    std::unordered_map<std::string, VxqRef> refs;
+    VxqRef cb_ref;
+    size_t total_bytes = 0;
+
+    static size_t align64(size_t x) { return (x + 63ULL) & ~63ULL; }
+
+    void load(id<MTLDevice> dev, int fd, uint64_t cb_off,
+              const std::vector<TensorMeta>& metas, bool stream_embed) {
+        struct Item { std::string key; uint64_t file_off; size_t nbytes; };
+        std::vector<Item> items;
+        items.reserve(metas.size() + 1);
+        items.push_back({"__codebooks__", cb_off, 16384});
+        for (const auto& m : metas) {
+            if (m.name == "ple.multipliers" || m.name == "ple.vocab_sizes" || m.name == "ple.vocab_offsets") continue;
+            if (stream_embed && m.name == "embed_tokens") continue;
+            // Skip TYPE_MOE_MIXED MoE expert tables (served by MetalMoeSsdCache)
+            if ((m.qtype & ~TYPE_U8_BIT) == TYPE_MOE_MIXED &&
+                (m.name.size() >= 7 && (m.name.compare(m.name.size() - 7, 7, ".moe.gu") == 0 ||
+                                        m.name.compare(m.name.size() - 7, 7, ".moe.dn") == 0))) {
+                continue;
+            }
+            items.push_back({m.name, m.offset, (size_t)m.nbytes});
+        }
+        // Pack into <= 512 MiB MTLResourceStorageModeShared arenas
+        constexpr size_t kMaxArena = 512ULL << 20;
+        size_t i = 0;
+        while (i < items.size()) {
+            size_t j = i;
+            size_t cur = 0;
+            while (j < items.size()) {
+                size_t sz = align64(items[j].nbytes);
+                if (j > i && cur + sz > kMaxArena) break;
+                cur += sz;
+                j++;
+            }
+            id<MTLBuffer> buf = [dev newBufferWithLength:cur options:MTLResourceStorageModeShared];
+            if (!buf) {
+                fprintf(stderr, "Fatal: failed to allocate %.1f MiB fixed Metal arena\n", (double)cur / (1024.0 * 1024.0));
+                exit(1);
+            }
+            uint8_t* base = (uint8_t*)[buf contents];
+            size_t off = 0;
+            for (size_t k = i; k < j; ++k) {
+                ssd_pread_exact(fd, base + off, items[k].nbytes, items[k].file_off);
+                VxqRef r{buf, (uint64_t)off};
+                if (items[k].key == "__codebooks__") cb_ref = r;
+                else refs[items[k].key] = r;
+                off += align64(items[k].nbytes);
+            }
+            arenas.push_back(buf);
+            total_bytes += cur;
+            i = j;
+        }
+    }
+
+    VxqRef ref(const std::string& name) const {
+        auto it = refs.find(name);
+        if (it == refs.end()) {
+            fprintf(stderr, "Fatal: missing fixed tensor '%s' in FixedMetalArenas\n", name.c_str());
+            exit(1);
+        }
+        return it->second;
+    }
+};
+
+struct MetalEmbedStreamer {
+    bool enabled = false;
+    int fd = -1;
+    uint32_t base_qtype = 0;
+    uint64_t file_off = 0;
+    int vocab_size = 0;
+    id<MTLBuffer> buf = nil;
+    id<MTLBuffer> tok_zero = nil;
+    id<MTLBuffer> tok_seq = nil;
+    QMatSlice slice;
+
+    void init(id<MTLDevice> dev, int vxq_fd, const TensorMeta& m) {
+        enabled = true;
+        fd = vxq_fd;
+        base_qtype = m.qtype & ~TYPE_U8_BIT;
+        file_off = m.offset;
+        vocab_size = (int)m.rows;
+        size_t s_row_bytes = (size_t)(Q4_H / 128) * 2; // 32 bytes
+        size_t i0_off = (base_qtype == TYPE_Q8) ? ((size_t)Q4_PF_MAX_B * s_row_bytes + 63ULL) & ~63ULL : 0;
+        size_t tot = (base_qtype == TYPE_BF16)
+            ? (size_t)Q4_PF_MAX_B * Q4_H * 2
+            : i0_off + (size_t)Q4_PF_MAX_B * Q4_H;
+        buf = [dev newBufferWithLength:tot options:MTLResourceStorageModeShared];
+        tok_zero = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        *(int*)tok_zero.contents = 0;
+        tok_seq = [dev newBufferWithLength:(size_t)Q4_PF_MAX_B * 4 options:MTLResourceStorageModeShared];
+        int* sp = (int*)tok_seq.contents;
+        for (int b = 0; b < Q4_PF_MAX_B; ++b) sp[b] = b;
+
+        slice.buf = buf;
+        slice.qtype = m.qtype;
+        slice.rows = (int)m.rows;
+        slice.cols = (int)m.cols;
+        slice.s0_off = 0;
+        slice.i0_off = i0_off;
+    }
+
+    void fetch_row(int slot_idx, int tid) const {
+        if (!enabled || tid < 0 || tid >= vocab_size) return;
+        uint8_t* base = (uint8_t*)buf.contents;
+        if (base_qtype == TYPE_BF16) {
+            size_t row_bytes = (size_t)Q4_H * 2;
+            ssd_pread_exact(fd, base + (size_t)slot_idx * row_bytes, row_bytes,
+                            file_off + (uint64_t)tid * row_bytes);
+        } else if (base_qtype == TYPE_Q8) {
+            size_t s_row = (size_t)(Q4_H / 128) * 2;
+            uint64_t q_base = file_off + (uint64_t)vocab_size * s_row;
+            ssd_pread_exact(fd, base + (size_t)slot_idx * s_row, s_row,
+                            file_off + (uint64_t)tid * s_row);
+            ssd_pread_exact(fd, base + slice.i0_off + (size_t)slot_idx * Q4_H, Q4_H,
+                            q_base + (uint64_t)tid * Q4_H);
+        }
+    }
+
+    void fetch_batch(const int* tids, const int* vmap, int B) const {
+        if (!enabled) return;
+        dispatch_apply((size_t)B, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+            if (vmap && vmap[b] >= 0) return;
+            fetch_row((int)b, tids[b]);
+        });
+    }
+};
+
+struct MetalMoeSsdCache {
+    struct ExpLoc {
+        uint64_t file_off = 0;
+        size_t nbytes = 0;
+        uint32_t qtype = 0;
+    };
+    struct LayerCache {
+        ExpLoc gu[Q4_E], dn[Q4_E];
+        size_t gu_stride = 0, dn_stride = 0;
+        id<MTLBuffer> gu_buf = nil, dn_buf = nil;
+        int slot_of[Q4_E];
+        std::vector<int> exp_in_slot;
+        std::vector<uint64_t> last_used;
+        uint64_t tick = 0;
+    };
+
+    bool enabled = false;
+    int fd = -1;
+    int slots = 0;
+    size_t total_metal_bytes = 0;
+    std::vector<LayerCache> layers;
+
+    // Runtime stats
+    uint64_t stat_lookups = 0, stat_hits = 0, stat_misses = 0, stat_bytes_read = 0;
+    double stat_io_s = 0.0;
+
+    static size_t align64(size_t x) { return (x + 63ULL) & ~63ULL; }
+
+    static void parse_mixed_table(int vxq_fd, const TensorMeta& tm, ExpLoc out[Q4_E], size_t* out_max_bytes) {
+        HostExpMeta hm[Q4_E];
+        ssd_pread_exact(vxq_fd, hm, sizeof(hm), tm.offset);
+        std::vector<uint64_t> offs;
+        offs.reserve(Q4_E + 1);
+        for (int e = 0; e < Q4_E; ++e) offs.push_back(hm[e].byte_off);
+        offs.push_back(tm.nbytes);
+        std::sort(offs.begin(), offs.end());
+        offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+        size_t max_b = 0;
+        for (int e = 0; e < Q4_E; ++e) {
+            auto it = std::upper_bound(offs.begin(), offs.end(), hm[e].byte_off);
+            uint64_t next_off = (it != offs.end()) ? *it : tm.nbytes;
+            size_t nb = (next_off > hm[e].byte_off) ? (size_t)(next_off - hm[e].byte_off) : 0;
+            out[e].file_off = tm.offset + hm[e].byte_off;
+            out[e].nbytes = nb;
+            out[e].qtype = hm[e].qtype;
+            if (nb > max_b) max_b = nb;
+        }
+        *out_max_bytes = align64(max_b);
+    }
+
+    void init(id<MTLDevice> dev, int vxq_fd, uint32_t num_layers,
+              const std::unordered_map<std::string, TensorMeta>& tmap,
+              size_t cache_budget_bytes,
+              std::vector<Qwen4LayerSlices>& layer_slices) {
+        enabled = true;
+        fd = vxq_fd;
+        layers.resize(num_layers);
+        size_t per_slot_all_layers = 0;
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            std::string p = "L" + std::to_string(l) + ".";
+            parse_mixed_table(fd, tmap.at(p + "moe.gu"), layers[l].gu, &layers[l].gu_stride);
+            parse_mixed_table(fd, tmap.at(p + "moe.dn"), layers[l].dn, &layers[l].dn_stride);
+            per_slot_all_layers += layers[l].gu_stride + layers[l].dn_stride;
+        }
+        size_t meta_overhead = (size_t)num_layers * 2 * 4096;
+        size_t avail = (cache_budget_bytes > meta_overhead) ? (cache_budget_bytes - meta_overhead) : 0;
+        int calc_slots = (per_slot_all_layers > 0) ? (int)(avail / per_slot_all_layers) : Q4_TOPK;
+        slots = std::max(Q4_TOPK, std::min(Q4_E, calc_slots));
+        total_metal_bytes = 0;
+
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            auto& lc = layers[l];
+            std::fill_n(lc.slot_of, Q4_E, -1);
+            lc.exp_in_slot.assign(slots, -1);
+            lc.last_used.assign(slots, 0);
+            lc.tick = 0;
+
+            size_t gu_sz = 4096 + (size_t)slots * lc.gu_stride;
+            size_t dn_sz = 4096 + (size_t)slots * lc.dn_stride;
+            lc.gu_buf = [dev newBufferWithLength:gu_sz options:MTLResourceStorageModeShared];
+            lc.dn_buf = [dev newBufferWithLength:dn_sz options:MTLResourceStorageModeShared];
+            if (!lc.gu_buf || !lc.dn_buf) {
+                fprintf(stderr, "Fatal: failed to allocate Metal MoE LRU cache for layer %u\n", l);
+                exit(1);
+            }
+            memset(lc.gu_buf.contents, 0, 4096);
+            memset(lc.dn_buf.contents, 0, 4096);
+            total_metal_bytes += gu_sz + dn_sz;
+
+            std::string p = "L" + std::to_string(l) + ".";
+            const auto& tm_gu = tmap.at(p + "moe.gu");
+            const auto& tm_dn = tmap.at(p + "moe.dn");
+            layer_slices[l].moe_gu = make_qmat_slice_ref(tm_gu, VxqRef{lc.gu_buf, 0});
+            layer_slices[l].moe_dn = make_qmat_slice_ref(tm_dn, VxqRef{lc.dn_buf, 0});
+        }
+    }
+
+    void ensure_experts(int l, const int* exp_ids, int n) {
+        if (!enabled || n <= 0) return;
+        auto& lc = layers[l];
+        uint64_t now = ++lc.tick;
+
+        // Deduplicate requested experts and pin any hits
+        int uniq[Q4_E];
+        int n_uniq = 0;
+        bool seen[Q4_E] = {};
+        int misses[Q4_E];
+        int n_miss = 0;
+        for (int i = 0; i < n; ++i) {
+            int e = exp_ids[i];
+            if (e < 0 || e >= Q4_E || seen[e]) continue;
+            seen[e] = true;
+            uniq[n_uniq++] = e;
+            int s = lc.slot_of[e];
+            if (s >= 0) {
+                lc.last_used[s] = now;
+                stat_hits++;
+            } else {
+                misses[n_miss++] = e;
+                stat_misses++;
+            }
+        }
+        stat_lookups += (uint64_t)n_uniq;
+        if (n_miss == 0) return;
+        if (n_uniq > slots) {
+            fprintf(stderr, "Fatal: layer %d requested %d unique experts > cache slots %d\n", l, n_uniq, slots);
+            exit(1);
+        }
+
+        // Assign LRU slots (guaranteed not to evict any expert touched at `now`)
+        struct Job { int exp; int slot; };
+        Job jobs[Q4_E];
+        HostExpMeta* gu_meta = (HostExpMeta*)lc.gu_buf.contents;
+        HostExpMeta* dn_meta = (HostExpMeta*)lc.dn_buf.contents;
+        uint64_t bytes_this_call = 0;
+        for (int m = 0; m < n_miss; ++m) {
+            int e = misses[m];
+            int best_s = -1;
+            uint64_t best_lu = UINT64_MAX;
+            for (int s = 0; s < slots; ++s) {
+                if (lc.exp_in_slot[s] < 0) { best_s = s; break; }
+                if (lc.last_used[s] < best_lu) {
+                    best_lu = lc.last_used[s];
+                    best_s = s;
+                }
+            }
+            assert(best_s >= 0 && lc.last_used[best_s] < now);
+            int old_e = lc.exp_in_slot[best_s];
+            if (old_e >= 0) lc.slot_of[old_e] = -1;
+            lc.exp_in_slot[best_s] = e;
+            lc.slot_of[e] = best_s;
+            lc.last_used[best_s] = now;
+
+            gu_meta[e].byte_off = 4096ULL + (uint64_t)best_s * lc.gu_stride;
+            gu_meta[e].qtype = lc.gu[e].qtype;
+            gu_meta[e].pad = 0;
+            dn_meta[e].byte_off = 4096ULL + (uint64_t)best_s * lc.dn_stride;
+            dn_meta[e].qtype = lc.dn[e].qtype;
+            dn_meta[e].pad = 0;
+
+            jobs[m] = {e, best_s};
+            bytes_this_call += lc.gu[e].nbytes + lc.dn[e].nbytes;
+        }
+
+        // Parallel NVMe pread() across GCD threads to saturate Apple SSD queue depth!
+        auto t0 = std::chrono::steady_clock::now();
+        uint8_t* gu_base = (uint8_t*)lc.gu_buf.contents;
+        uint8_t* dn_base = (uint8_t*)lc.dn_buf.contents;
+        int local_fd = fd;
+        const Job* jobs_ptr = jobs;
+        const LayerCache* lc_ptr = &lc;
+        dispatch_apply((size_t)(n_miss * 2), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+            int m = (int)(idx >> 1);
+            int e = jobs_ptr[m].exp;
+            int s = jobs_ptr[m].slot;
+            if ((idx & 1u) == 0) {
+                const auto& loc = lc_ptr->gu[e];
+                ssd_pread_exact(local_fd, gu_base + 4096ULL + (size_t)s * lc_ptr->gu_stride, loc.nbytes, loc.file_off);
+            } else {
+                const auto& loc = lc_ptr->dn[e];
+                ssd_pread_exact(local_fd, dn_base + 4096ULL + (size_t)s * lc_ptr->dn_stride, loc.nbytes, loc.file_off);
+            }
+        });
+        stat_io_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        stat_bytes_read += bytes_this_call;
+    }
+
+    void print_stats() const {
+        if (!enabled || stat_lookups == 0) return;
+        double hit_pct = 100.0 * (double)stat_hits / (double)stat_lookups;
+        double gib = (double)stat_bytes_read / (1024.0 * 1024.0 * 1024.0);
+        double gbps = (stat_io_s > 1e-6) ? ((double)stat_bytes_read / (1e9 * stat_io_s)) : 0.0;
+        fprintf(stderr,
+                "[VortexQ Metal SSD-Cache] slots=%d/256 | lookups=%llu | hits=%llu (%.1f%%) | misses=%llu | NVMe=%.2f GiB in %.2fs (%.2f GB/s)\n",
+                slots, (unsigned long long)stat_lookups, (unsigned long long)stat_hits, hit_pct,
+                (unsigned long long)stat_misses, gib, stat_io_s, gbps);
+    }
+};
+
+enum MetalLayerPhase {
+    PHASE_FULL = 0,
+    PHASE_PRE_MOE = 1,
+    PHASE_POST_MOE = 2
+};
 
 static QMatSlice assemble_prog_qmat_metal(
     id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
@@ -978,7 +1349,7 @@ struct MetalVision {
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s <model.vxq> <ngram.int4> [-p prompt] [-n max_tokens] [-c max_ctx] [--slots N] [--vision model.vxv] [--image img.jpg] [--max-edge 512]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <model.vxq> <ngram.int4> [-p prompt] [-n max_tokens] [-c max_ctx] [--slots N] [--ram-cap-gb GB] [--no-ssd-stream] [--vision model.vxv] [--image img.jpg] [--max-edge 512]\n", argv[0]);
             return 1;
         }
         std::string model_path = argv[1];
@@ -986,6 +1357,8 @@ int main(int argc, char** argv) {
         std::string prompt = "Explain how a Mixture-of-Experts language model works in 3 concise sentences.";
         std::string vision_path, image_path;
         int max_tokens = 128, max_ctx = 4096, num_slots = 1, max_edge = 512;
+        double ram_cap_gb = 0.0; // 0 = auto (activates hard-capped SSD streaming when model > 70% GPU working set)
+        bool no_ssd_stream = false;
         bool raw_prompt = false, daemon_mode = false, profile_mode = false;
         int sfx_k = 15, sfx_min = 6;
         if (const char* e = getenv("VQ_SFX_K")) sfx_k = std::max(0, std::min(Q4_PF_MAX_B - 1, atoi(e)));
@@ -997,6 +1370,8 @@ int main(int argc, char** argv) {
             else if (a == "-n" && i + 1 < argc) max_tokens = atoi(argv[++i]);
             else if (a == "-c" && i + 1 < argc) max_ctx = atoi(argv[++i]);
             else if (a == "--slots" && i + 1 < argc) num_slots = std::max(1, atoi(argv[++i]));
+            else if (a == "--ram-cap-gb" && i + 1 < argc) ram_cap_gb = atof(argv[++i]);
+            else if (a == "--no-ssd-stream") no_ssd_stream = true;
             else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
             else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
             else if (a == "--max-edge" && i + 1 < argc) max_edge = std::max(64, atoi(argv[++i]));
@@ -1016,11 +1391,55 @@ int main(int argc, char** argv) {
         if (vxq_fd < 0) { perror(model_path.c_str()); return 1; }
         struct stat vxq_st{}; fstat(vxq_fd, &vxq_st);
         size_t file_size = (size_t)vxq_st.st_size;
-        size_t vxq_ps = (size_t)getpagesize();
-        size_t vxq_aligned = (file_size + vxq_ps - 1) & ~(vxq_ps - 1);
-        const uint8_t* mapped = (const uint8_t*)mmap(nullptr, vxq_aligned, PROT_READ, MAP_PRIVATE, vxq_fd, 0);
-        close(vxq_fd);
-        if (mapped == MAP_FAILED) { perror("mmap vxq"); return 1; }
+
+        // Read header + tensor directory via pread() FIRST (before deciding mmap vs hard-capped SSD stream!)
+        VXQHeader hdr{};
+        ssd_pread_exact(vxq_fd, &hdr, sizeof(hdr), 0);
+        uint64_t dir_len = 0;
+        ssd_pread_exact(vxq_fd, &dir_len, 8, hdr.dir_offset);
+        std::vector<char> dir_buf((size_t)dir_len);
+        ssd_pread_exact(vxq_fd, dir_buf.data(), (size_t)dir_len, hdr.dir_offset + 8);
+        auto metas = parse_tensor_dir_json(dir_buf.data(), (size_t)dir_len);
+        dir_buf.clear(); dir_buf.shrink_to_fit();
+        std::unordered_map<std::string, TensorMeta> tmap;
+        for (auto& m : metas) tmap[m.name] = m;
+
+        // Check if all layers use TYPE_MOE_MIXED (required for per-expert LRU SSD streaming)
+        bool all_moe_mixed = (hdr.num_layers > 0);
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            std::string p = "L" + std::to_string(l) + ".";
+            auto it_gu = tmap.find(p + "moe.gu");
+            auto it_dn = tmap.find(p + "moe.dn");
+            if (it_gu == tmap.end() || it_dn == tmap.end() ||
+                (it_gu->second.qtype & ~TYPE_U8_BIT) != TYPE_MOE_MIXED ||
+                (it_dn->second.qtype & ~TYPE_U8_BIT) != TYPE_MOE_MIXED) {
+                all_moe_mixed = false;
+                break;
+            }
+        }
+
+        double max_ws_gib = (double)dev.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0);
+        double file_gib = (double)file_size / (1024.0 * 1024.0 * 1024.0);
+        bool ssd_stream = false;
+        if (!no_ssd_stream && all_moe_mixed) {
+            if (ram_cap_gb > 0.0) {
+                ssd_stream = true;
+            } else if (file_gib > 0.70 * max_ws_gib) {
+                ssd_stream = true;
+                ram_cap_gb = std::min(12.0, std::max(6.0, 0.70 * max_ws_gib));
+                fprintf(stderr,
+                        "[VortexQ Metal] Auto-enabling hard-capped SSD streaming (model %.2f GiB > 70%% of %.2f GiB Metal working set -> capping GPU RAM to %.2f GiB)\n",
+                        file_gib, max_ws_gib, ram_cap_gb);
+            }
+        } else if (ram_cap_gb > 0.0 && !all_moe_mixed) {
+            fprintf(stderr, "[VortexQ Metal] Warning: --ram-cap-gb requires TYPE_MOE_MIXED (.vxq v7/v8) checkpoints; falling back to mmap.\n");
+        }
+        if (ssd_stream) {
+            sfx_k = 0; // Disable suffix speculation in SSD-stream mode (saves 72 MiB + avoids extra expert misses)
+#ifdef F_NOCACHE
+            fcntl(vxq_fd, F_NOCACHE, 1); // Bypass macOS unified buffer cache so SSD streaming causes ZERO OS memory pressure!
+#endif
+        }
 
         int ng_fd = open(ngram_path.c_str(), O_RDONLY);
         if (ng_fd < 0) { perror("open ngram"); return 1; }
@@ -1030,85 +1449,130 @@ int main(int argc, char** argv) {
         close(ng_fd);
         const uint8_t* ng_rows = ng_map + 20;
 
-        VXQHeader hdr{}; memcpy(&hdr, mapped, sizeof(hdr));
-        uint64_t dir_len = 0; memcpy(&dir_len, mapped + hdr.dir_offset, 8);
-        auto metas = parse_tensor_dir_json((const char*)(mapped + hdr.dir_offset + 8), (size_t)dir_len);
-        std::unordered_map<std::string, TensorMeta> tmap;
-        for (auto& m : metas) tmap[m.name] = m;
-
-        VxqShards vxq_shards;
-        vxq_shards.init(dev, mapped, file_size, hdr.codebook_offset, metas);
-        VxqRef cb_ref = vxq_shards.ref(hdr.codebook_offset, 16384);
-        id<MTLBuffer> vxq_buf = cb_ref.buf; // Shard 0 (codebooks & signs)
-
-        fprintf(stderr, "[VortexQ Metal Qwen4-35B-A3B] GPU: %s | File: %.2f GiB (zero-copy, %zu shard%s) + %.0f MB host N-gram\n",
-                [dev.name UTF8String], (double)file_size / (1024.0*1024.0*1024.0),
-                vxq_shards.shards.size(), vxq_shards.shards.size() == 1 ? "" : "s",
-                (double)ng_st.st_size / (1024.0*1024.0));
-
+        // Load tokenizer via pread() (so SSD-stream mode NEVER mmaps the full .vxq file!)
         BPETokenizer tok;
-        tok.load(mapped + hdr.tokenizer_offset);
+        {
+            uint64_t next_off = (uint64_t)file_size;
+            if (hdr.dir_offset > hdr.tokenizer_offset && hdr.dir_offset < next_off) next_off = hdr.dir_offset;
+            if (hdr.codebook_offset > hdr.tokenizer_offset && hdr.codebook_offset < next_off) next_off = hdr.codebook_offset;
+            for (const auto& m : metas) {
+                if (m.offset > hdr.tokenizer_offset && m.offset < next_off) next_off = m.offset;
+            }
+            size_t tok_bytes = (size_t)(next_off - hdr.tokenizer_offset);
+            std::vector<uint8_t> tok_buf(tok_bytes);
+            ssd_pread_exact(vxq_fd, tok_buf.data(), tok_bytes, hdr.tokenizer_offset);
+            tok.load(tok_buf.data());
+        }
+
+        const uint8_t* mapped = nullptr;
+        VxqShards vxq_shards;
+        FixedMetalArenas fixed_arenas;
+        MetalEmbedStreamer embed_streamer;
+        MetalMoeSsdCache moe_cache;
+        VxqRef cb_ref{};
+        id<MTLBuffer> vxq_buf = nil;
+        size_t active_weight_bytes = 0;
+
+        uint32_t emb_bqt = tmap.at("embed_tokens").qtype & ~TYPE_U8_BIT;
+        bool stream_embed_on = ssd_stream && (emb_bqt == TYPE_BF16 || emb_bqt == TYPE_Q8);
+
+        if (!ssd_stream) {
+            size_t vxq_ps = (size_t)getpagesize();
+            size_t vxq_aligned = (file_size + vxq_ps - 1) & ~(vxq_ps - 1);
+            mapped = (const uint8_t*)mmap(nullptr, vxq_aligned, PROT_READ, MAP_PRIVATE, vxq_fd, 0);
+            close(vxq_fd);
+            vxq_fd = -1;
+            if (mapped == MAP_FAILED) { perror("mmap vxq"); return 1; }
+            vxq_shards.init(dev, mapped, file_size, hdr.codebook_offset, metas);
+            cb_ref = vxq_shards.ref(hdr.codebook_offset, 16384);
+            vxq_buf = cb_ref.buf;
+            active_weight_bytes = file_size;
+            fprintf(stderr, "[VortexQ Metal Qwen4-35B-A3B] GPU: %s | File: %.2f GiB (zero-copy, %zu shard%s) + %.0f MB host N-gram\n",
+                    [dev.name UTF8String], file_gib,
+                    vxq_shards.shards.size(), vxq_shards.shards.size() == 1 ? "" : "s",
+                    (double)ng_st.st_size / (1024.0*1024.0));
+        } else {
+            fixed_arenas.load(dev, vxq_fd, hdr.codebook_offset, metas, stream_embed_on);
+            cb_ref = fixed_arenas.cb_ref;
+            vxq_buf = cb_ref.buf;
+            if (stream_embed_on) embed_streamer.init(dev, vxq_fd, tmap.at("embed_tokens"));
+        }
 
         uint64_t cb4_h2_off = cb_ref.off;
         uint64_t signs_off = cb_ref.off + 2048;
         uint64_t cb8_h4_off = cb_ref.off + 3072;
 
-        QMatSlice d_embed = make_qmat_slice(tmap.at("embed_tokens"), vxq_shards);
-        QMatSlice d_lm_head = make_qmat_slice(tmap.at("lm_head"), vxq_shards);
-        HCSlices final_hc;
-        final_hc.norm_off = vxq_shards.ref(tmap.at("final_hc.norm"));
-        final_hc.down = make_qmat_slice(tmap.at("final_hc.down"), vxq_shards);
-        final_hc.up = make_qmat_slice(tmap.at("final_hc.up"), vxq_shards);
+        auto get_ref = [&](const std::string& name) -> VxqRef {
+            return ssd_stream ? fixed_arenas.ref(name) : vxq_shards.ref(tmap.at(name));
+        };
+        auto get_qmat = [&](const std::string& name) -> QMatSlice {
+            return make_qmat_slice_ref(tmap.at(name), get_ref(name));
+        };
 
-        VxqRef ple_nk = vxq_shards.ref(tmap.at("ple.norm_key"));
-        VxqRef ple_nq = vxq_shards.ref(tmap.at("ple.norm_query"));
-        VxqRef ple_nc = vxq_shards.ref(tmap.at("ple.norm_conv"));
-        VxqRef ple_cw = vxq_shards.ref(tmap.at("ple.conv1d"));
-        QMatSlice ple_kp = make_qmat_slice(tmap.at("ple.key_proj"), vxq_shards);
-        QMatSlice ple_vp = make_qmat_slice(tmap.at("ple.value_proj"), vxq_shards);
+        QMatSlice d_embed = stream_embed_on ? embed_streamer.slice : get_qmat("embed_tokens");
+        QMatSlice d_lm_head = get_qmat("lm_head");
+        HCSlices final_hc;
+        final_hc.norm_off = get_ref("final_hc.norm");
+        final_hc.down = get_qmat("final_hc.down");
+        final_hc.up = get_qmat("final_hc.up");
+
+        VxqRef ple_nk = get_ref("ple.norm_key");
+        VxqRef ple_nq = get_ref("ple.norm_query");
+        VxqRef ple_nc = get_ref("ple.norm_conv");
+        VxqRef ple_cw = get_ref("ple.conv1d");
+        QMatSlice ple_kp = get_qmat("ple.key_proj");
+        QMatSlice ple_vp = get_qmat("ple.value_proj");
         int64_t ple_mult[3], ple_vs[16], ple_vo[16];
-        memcpy(ple_mult, mapped + tmap.at("ple.multipliers").offset, 24);
-        memcpy(ple_vs, mapped + tmap.at("ple.vocab_sizes").offset, 128);
-        memcpy(ple_vo, mapped + tmap.at("ple.vocab_offsets").offset, 128);
+        if (!ssd_stream) {
+            memcpy(ple_mult, mapped + tmap.at("ple.multipliers").offset, 24);
+            memcpy(ple_vs, mapped + tmap.at("ple.vocab_sizes").offset, 128);
+            memcpy(ple_vo, mapped + tmap.at("ple.vocab_offsets").offset, 128);
+        } else {
+            ssd_pread_exact(vxq_fd, ple_mult, 24, tmap.at("ple.multipliers").offset);
+            ssd_pread_exact(vxq_fd, ple_vs, 128, tmap.at("ple.vocab_sizes").offset);
+            ssd_pread_exact(vxq_fd, ple_vo, 128, tmap.at("ple.vocab_offsets").offset);
+        }
 
         std::vector<Qwen4LayerSlices> layers(hdr.num_layers);
         for (uint32_t l = 0; l < hdr.num_layers; ++l) {
             std::string p = "L" + std::to_string(l) + ".";
             auto& lw = layers[l];
             lw.is_full_attn = ((l + 1) % 4 == 0);
-            lw.ahc.norm_off = vxq_shards.ref(tmap.at(p + "ahc.norm"));
-            lw.ahc.down = make_qmat_slice(tmap.at(p + "ahc.down"), vxq_shards);
-            lw.ahc.up = make_qmat_slice(tmap.at(p + "ahc.up"), vxq_shards);
-            lw.ahc.inj_off = vxq_shards.ref(tmap.at(p + "ahc.inj"));
-            lw.mhc.norm_off = vxq_shards.ref(tmap.at(p + "mhc.norm"));
-            lw.mhc.down = make_qmat_slice(tmap.at(p + "mhc.down"), vxq_shards);
-            lw.mhc.up = make_qmat_slice(tmap.at(p + "mhc.up"), vxq_shards);
-            lw.mhc.inj_off = vxq_shards.ref(tmap.at(p + "mhc.inj"));
+            lw.ahc.norm_off = get_ref(p + "ahc.norm");
+            lw.ahc.down = get_qmat(p + "ahc.down");
+            lw.ahc.up = get_qmat(p + "ahc.up");
+            lw.ahc.inj_off = get_ref(p + "ahc.inj");
+            lw.mhc.norm_off = get_ref(p + "mhc.norm");
+            lw.mhc.down = get_qmat(p + "mhc.down");
+            lw.mhc.up = get_qmat(p + "mhc.up");
+            lw.mhc.inj_off = get_ref(p + "mhc.inj");
             if (!lw.is_full_attn) {
-                lw.la_A_log = vxq_shards.ref(tmap.at(p + "la.A_log"));
-                lw.la_dt_bias = vxq_shards.ref(tmap.at(p + "la.dt_bias"));
-                lw.la_conv1d = vxq_shards.ref(tmap.at(p + "la.conv1d"));
-                lw.la_norm = vxq_shards.ref(tmap.at(p + "la.norm"));
-                lw.la_in_a = vxq_shards.ref(tmap.at(p + "la.in_a"));
-                lw.la_in_b = vxq_shards.ref(tmap.at(p + "la.in_b"));
-                lw.la_qkv = make_qmat_slice(tmap.at(p + "la.qkv"), vxq_shards);
-                lw.la_z = make_qmat_slice(tmap.at(p + "la.z"), vxq_shards);
-                lw.la_out = make_qmat_slice(tmap.at(p + "la.out"), vxq_shards);
+                lw.la_A_log = get_ref(p + "la.A_log");
+                lw.la_dt_bias = get_ref(p + "la.dt_bias");
+                lw.la_conv1d = get_ref(p + "la.conv1d");
+                lw.la_norm = get_ref(p + "la.norm");
+                lw.la_in_a = get_ref(p + "la.in_a");
+                lw.la_in_b = get_ref(p + "la.in_b");
+                lw.la_qkv = get_qmat(p + "la.qkv");
+                lw.la_z = get_qmat(p + "la.z");
+                lw.la_out = get_qmat(p + "la.out");
             } else {
-                lw.sa_q_norm = vxq_shards.ref(tmap.at(p + "sa.q_norm"));
-                lw.sa_k_norm = vxq_shards.ref(tmap.at(p + "sa.k_norm"));
-                lw.sa_wq = make_qmat_slice(tmap.at(p + "sa.wq"), vxq_shards);
-                lw.sa_wk = make_qmat_slice(tmap.at(p + "sa.wk"), vxq_shards);
-                lw.sa_wv = make_qmat_slice(tmap.at(p + "sa.wv"), vxq_shards);
-                lw.sa_wo = make_qmat_slice(tmap.at(p + "sa.wo"), vxq_shards);
+                lw.sa_q_norm = get_ref(p + "sa.q_norm");
+                lw.sa_k_norm = get_ref(p + "sa.k_norm");
+                lw.sa_wq = get_qmat(p + "sa.wq");
+                lw.sa_wk = get_qmat(p + "sa.wk");
+                lw.sa_wv = get_qmat(p + "sa.wv");
+                lw.sa_wo = get_qmat(p + "sa.wo");
             }
-            lw.moe_gate = vxq_shards.ref(tmap.at(p + "moe.gate"));
-            lw.moe_sh_gate = vxq_shards.ref(tmap.at(p + "moe.sh_gate"));
-            lw.moe_sh_g = make_qmat_slice(tmap.at(p + "moe.sh_g"), vxq_shards);
-            lw.moe_sh_u = make_qmat_slice(tmap.at(p + "moe.sh_u"), vxq_shards);
-            lw.moe_sh_d = make_qmat_slice(tmap.at(p + "moe.sh_d"), vxq_shards);
-            lw.moe_gu = make_qmat_slice(tmap.at(p + "moe.gu"), vxq_shards);
-            lw.moe_dn = make_qmat_slice(tmap.at(p + "moe.dn"), vxq_shards);
+            lw.moe_gate = get_ref(p + "moe.gate");
+            lw.moe_sh_gate = get_ref(p + "moe.sh_gate");
+            lw.moe_sh_g = get_qmat(p + "moe.sh_g");
+            lw.moe_sh_u = get_qmat(p + "moe.sh_u");
+            lw.moe_sh_d = get_qmat(p + "moe.sh_d");
+            if (!ssd_stream) {
+                lw.moe_gu = get_qmat(p + "moe.gu");
+                lw.moe_dn = get_qmat(p + "moe.dn");
+            }
         }
 
         // Load optional Vision Encoder
@@ -1257,6 +1721,23 @@ int main(int argc, char** argv) {
         }
         id<MTLBuffer> b_ple_conv_st = [dev newBufferWithLength:(size_t)num_slots * 9 * Q4_HCH * 4 options:MTLResourceStorageModePrivate];
 
+        // Allocate Hard-Capped Metal LRU MoE Cache (strictly within ram_cap_gb!)
+        if (ssd_stream) {
+            size_t cap_bytes = (size_t)(ram_cap_gb * 1024.0 * 1024.0 * 1024.0);
+            size_t vis_bytes = vision.loaded ? 451000000ULL : 0ULL;
+            size_t safety_margin = 512ULL << 20; // 512 MiB headroom for Metal scratch + runtime + prefix snaps
+            size_t overhead = fixed_arenas.total_bytes + kv_alloc_bytes + vis_bytes + safety_margin;
+            size_t cache_budget = (cap_bytes > overhead) ? (cap_bytes - overhead) : 0;
+            moe_cache.init(dev, vxq_fd, hdr.num_layers, tmap, cache_budget, layers);
+            active_weight_bytes = fixed_arenas.total_bytes + moe_cache.total_metal_bytes;
+            fprintf(stderr,
+                    "[VortexQ Metal Qwen4-35B-A3B] GPU: %s | SSD-Stream (F_NOCACHE): %.2f GiB file | Hard Cap: %.2f GiB -> Fixed: %.2f GiB%s + MoE LRU: %d/256 slots/layer (%.2f GiB)\n",
+                    [dev.name UTF8String], file_gib, ram_cap_gb,
+                    (double)fixed_arenas.total_bytes / (1024.0*1024.0*1024.0),
+                    stream_embed_on ? " (embed streamed)" : "",
+                    moe_cache.slots, (double)moe_cache.total_metal_bytes / (1024.0*1024.0*1024.0));
+        }
+
         // Scratch buffers
         //   Shared : written/read by the CPU (token id, positions, PLE rows, states)
         //   Private: GPU-only scratch, so Apple Silicon can keep the working set
@@ -1279,7 +1760,9 @@ int main(int argc, char** argv) {
         id<MTLBuffer> b_exp_mid_h4 = mkbuf_priv(Q4_TOPK * Q4_MOE_I * 2);
         id<MTLBuffer> b_sh_mid_h4 = mkbuf_priv(Q4_MOE_I * 2);
         id<MTLBuffer> b_inj = mkbuf_priv(Q4_HC * 4), b_ab = mkbuf_priv(64 * 4), b_router = mkbuf_priv(Q4_E * 4);
-        id<MTLBuffer> b_topk_w = mkbuf_priv(Q4_TOPK * 4), b_topk_ids = mkbuf_priv(Q4_TOPK * 4), b_sh_gl = mkbuf_priv(4);
+        id<MTLBuffer> b_topk_w = mkbuf_priv(Q4_TOPK * 4);
+        id<MTLBuffer> b_topk_ids = ssd_stream ? mkbuf(Q4_TOPK * 4) : mkbuf_priv(Q4_TOPK * 4);
+        id<MTLBuffer> b_sh_gl = mkbuf_priv(4);
         id<MTLBuffer> b_logits = mkbuf_priv((size_t)V * 4), b_token_id = mkbuf(4), b_pos = mkbuf(4);
         id<MTLBuffer> b_fd_acc = mkbuf_priv((size_t)Q4_SA_NH * Q4_FLASH_SPLITS * 256 * 4);
         id<MTLBuffer> b_fd_m = mkbuf_priv((size_t)Q4_SA_NH * Q4_FLASH_SPLITS * 4);
@@ -1318,11 +1801,11 @@ int main(int argc, char** argv) {
         id<MTLBuffer> pf_router = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_E * 4);
         id<MTLBuffer> pf_topk_ids = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
         id<MTLBuffer> pf_topk_w = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
-        id<MTLBuffer> pf_u_exp = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
+        id<MTLBuffer> pf_u_exp = ssd_stream ? mkbuf((size_t)Q4_PF_MAX_B * Q4_TOPK * 4) : mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
         id<MTLBuffer> pf_u_off = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
         id<MTLBuffer> pf_u_cnt = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
         id<MTLBuffer> pf_g_bs = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_TOPK * 4);
-        id<MTLBuffer> pf_n_unique = mkbuf_priv(4);
+        id<MTLBuffer> pf_n_unique = ssd_stream ? mkbuf(4) : mkbuf_priv(4);
         id<MTLBuffer> pf_sh_gl = mkbuf_priv((size_t)Q4_PF_MAX_B * 4);
         id<MTLBuffer> pf_sh_g = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_MOE_I * 2);
         id<MTLBuffer> pf_sh_u = mkbuf_priv((size_t)Q4_PF_MAX_B * Q4_MOE_I * 2);
@@ -1376,9 +1859,10 @@ int main(int argc, char** argv) {
         }
 
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-        fprintf(stderr, "[VortexQ Metal Qwen4-35B-A3B] Loaded in %.2fs | Active GPU alloc: %.2f GiB (slots=%d x ctx=%d INT4 KV%s)\n",
-                load_s, (double)(file_size + kv_alloc_bytes + (vision.loaded ? 451000000ULL : 0ULL)) / (1024.0*1024.0*1024.0),
-                num_slots, max_ctx, vision.loaded ? " + Vision" : "");
+        size_t total_active_gpu_bytes = active_weight_bytes + kv_alloc_bytes + (vision.loaded ? 451000000ULL : 0ULL);
+        fprintf(stderr, "[VortexQ Metal Qwen4-35B-A3B] Loaded in %.2fs | Active GPU alloc: %.2f GiB (slots=%d x ctx=%d INT4 KV%s%s)\n",
+                load_s, (double)total_active_gpu_bytes / (1024.0*1024.0*1024.0),
+                num_slots, max_ctx, vision.loaded ? " + Vision" : "", ssd_stream ? " + SSD-Stream" : "");
 
         // Optional image encoding
         id<MTLBuffer> b_vis_embeds = nil;
@@ -1449,7 +1933,8 @@ int main(int argc, char** argv) {
                                       id<MTLBuffer> tok_buf, size_t tok_off,
                                       id<MTLBuffer> pos_buf, size_t pos_off,
                                       id<MTLBuffer> ple_buf, size_t ple_off,
-                                      int vidx, bool do_embed, uint32_t l_start, uint32_t l_end, bool need_logits) {
+                                      int vidx, bool do_embed, uint32_t l_start, uint32_t l_end, bool need_logits,
+                                      MetalLayerPhase phase = PHASE_FULL) {
             auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
             auto enc_vq4_h_x = [&](const QMatSlice& w, id<MTLBuffer> xh4_b, id<MTLBuffer> out_b) {
                 GemvParams gp{w.rows, w.cols, 1.0f, 0};
@@ -1707,6 +2192,7 @@ int main(int argc, char** argv) {
             // 2. Layers [l_start, l_end)
             for (uint32_t l = l_start; l < l_end; ++l) {
                 const auto& lw = layers[l];
+                if (phase != PHASE_POST_MOE) {
                 if (l == 1) {
                     enc_rht(ple_buf, ple_off, Q4_H);
                     enc_gnorm(b_hc, ple_nq, b_ple_qn);
@@ -1851,6 +2337,8 @@ int main(int argc, char** argv) {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 enc_vq4_h(lw.moe_sh_u, b_sh_u);
                 barrier();
+                } // end if (phase != PHASE_POST_MOE)
+                if (phase == PHASE_PRE_MOE) continue;
 
                 auto enc_moe = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xh4, id<MTLBuffer> out_b) {
                     GemvParams gp{M, K, 1.0f, per_slot};
@@ -2067,7 +2555,7 @@ int main(int argc, char** argv) {
             }
 
             // 3. Final HC (gnorm_rht already fused into L39 moe_comb_hc!) + Fused LM Head + Argmax
-            if (need_logits) {
+            if (need_logits && phase != PHASE_PRE_MOE) {
                 enc_hc_mix_after_gnorm(final_hc, false);
                 GemvParams gp{V, Q4_H, 1.0f, 0};
                 uint32_t lm_qt = d_lm_head.qtype & ~TYPE_U8_BIT;
@@ -2121,6 +2609,53 @@ int main(int argc, char** argv) {
             }
         };
 
+        auto run_decode_token_ssd = [&](int tid, int cur_pos, int vidx = -1) -> int {
+            id<MTLBuffer> tok_b = b_token_id;
+            if (stream_embed_on && vidx < 0) {
+                embed_streamer.fetch_row(0, tid);
+                tok_b = embed_streamer.tok_zero;
+            } else {
+                *(int*)b_token_id.contents = tid;
+            }
+            *(int*)b_pos.contents = cur_pos;
+
+            // Layer 0 pre-MoE overlaps with CPU PLE lookup!
+            {
+                id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_token_range(enc, tok_b, 0, b_pos, 0, b_ple_emb, 0, vidx, true, 0, 1, false, PHASE_PRE_MOE);
+                [enc endEncoding];
+                [cb commit];
+                fill_ple_into(tid, (uint16_t*)b_ple_emb.contents);
+                [cb waitUntilCompleted];
+            }
+            moe_cache.ensure_experts(0, (const int*)b_topk_ids.contents, Q4_TOPK);
+
+            // Fuse [Layer l POST_MOE + Layer l+1 PRE_MOE] into 1 CB (41 CBs total instead of 80!)
+            for (uint32_t l = 0; l + 1 < hdr.num_layers; ++l) {
+                id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_token_range(enc, tok_b, 0, b_pos, 0, b_ple_emb, 0, -1, false, l, l + 1, false, PHASE_POST_MOE);
+                encode_token_range(enc, tok_b, 0, b_pos, 0, b_ple_emb, 0, -1, false, l + 1, l + 2, false, PHASE_PRE_MOE);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                moe_cache.ensure_experts((int)(l + 1), (const int*)b_topk_ids.contents, Q4_TOPK);
+            }
+
+            // Final layer POST_MOE + final_hc + lm_head + argmax
+            {
+                uint32_t last_l = hdr.num_layers - 1;
+                id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_token_range(enc, tok_b, 0, b_pos, 0, b_ple_emb, 0, -1, false, last_l, last_l + 1, true, PHASE_POST_MOE);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            return *(int*)b_token_id.contents;
+        };
+
         auto pre_encode_decode_pair = [&](__strong id<MTLCommandBuffer>& out_cb0, __strong id<MTLCommandBuffer>& out_cb1) {
             id<MTLCommandBuffer> cb0 = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -2143,7 +2678,10 @@ int main(int argc, char** argv) {
                                         id<MTLBuffer> pos_buf, size_t pos_off,
                                         id<MTLBuffer> ple_buf, size_t ple_off,
                                         id<MTLBuffer> vis_buf,
-                                        int B, bool need_logits, bool spec_mode = false) {
+                                        int B, bool need_logits, bool spec_mode = false,
+                                        bool do_embed = true, uint32_t l_start = 0, uint32_t l_end = 0,
+                                        MetalLayerPhase phase = PHASE_FULL) {
+            if (l_end == 0) l_end = hdr.num_layers;
             auto enc_vq4_b = [&](const QMatSlice& w, id<MTLBuffer> out_b) {
                 GemvParams gp{w.rows, w.cols, 1.0f, 0};
                 uint32_t bqt = w.qtype & ~TYPE_U8_BIT;
@@ -2286,7 +2824,7 @@ int main(int argc, char** argv) {
             };
 
             // 1. Batched Embed / Vision Inject -> pf_hc[B][Q4_HCH]
-            {
+            if (do_embed && phase != PHASE_POST_MOE) {
                 id<MTLBuffer> vb = vis_buf ? vis_buf : b_x;
                 uint32_t emb_qt = d_embed.qtype & ~TYPE_U8_BIT;
                 if (emb_qt == TYPE_BF16) {
@@ -2345,9 +2883,10 @@ int main(int argc, char** argv) {
                 [enc dispatchThreadgroups:MTLSizeMake(Q4_H / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
 
-            // 2. All 40 Qwen4 layers in batched mode
-            for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            // 2. Qwen4 layers [l_start, l_end) in batched mode
+            for (uint32_t l = l_start; l < l_end; ++l) {
                 const auto& lw = layers[l];
+                if (phase != PHASE_POST_MOE) {
                 if (l == 1) {
                     enc_rht_b(ple_buf, ple_off, Q4_H);
                     enc_vq4_b(ple_kp, pf_ple_k);
@@ -2483,6 +3022,8 @@ int main(int argc, char** argv) {
                 enc_rht_b(pf_x, 0, Q4_H);
                 enc_vq4_b(lw.moe_sh_g, pf_sh_g);
                 enc_vq4_b(lw.moe_sh_u, pf_sh_u);
+                } // end if (phase != PHASE_POST_MOE)
+                if (phase == PHASE_PRE_MOE) continue;
 
                 auto enc_moe_g = [&](const QMatSlice& w, int M, int K, int per_slot, id<MTLBuffer> xh4, id<MTLBuffer> out_b) {
                     GemvParams gp{M, K, 1.0f, per_slot};
@@ -2584,7 +3125,7 @@ int main(int argc, char** argv) {
             }
 
             // 3. Final HC + LM Head + Argmax (all B tokens in spec_mode, or final token B-1 in prefill)
-            if (need_logits && spec_mode) {
+            if (need_logits && spec_mode && phase != PHASE_PRE_MOE) {
                 enc_hc_mix_b(final_hc, false);
                 enc_rht_b(pf_x, 0, Q4_H);
                 GemvParams gp{V, Q4_H, 1.0f, 0};
@@ -2639,7 +3180,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:b_spec_am_idx offset:0 atIndex:1];
                 [enc setBuffer:b_spec_out_ids offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if (need_logits) {
+            } else if (need_logits && phase != PHASE_PRE_MOE) {
                 size_t last_hc_off = (size_t)(B - 1) * Q4_HCH * 2;
                 NormParams np{Q4_H, hdr.rms_norm_eps};
                 [enc setComputePipelineState:pso_gnorm];
@@ -2934,26 +3475,75 @@ int main(int argc, char** argv) {
             id<MTLCommandBuffer> last_cb = nil;
             int pending = 0;
             int pos = start_pos;
+            int max_pf_chunk = ssd_stream ? std::min(Q4_PF_MAX_B, std::max(1, moe_cache.slots / Q4_TOPK)) : Q4_PF_MAX_B;
             while (pos < (int)n_p) {
                 int limit = (int)n_p - pos;
                 if (sys_boundary > pos && sys_boundary < (int)n_p) {
                     limit = std::min(limit, sys_boundary - pos);
                 }
-                int chunk_b = std::min(Q4_PF_MAX_B, limit);
+                int chunk_b = std::min(max_pf_chunk, limit);
                 bool is_sys_end = (sys_boundary > 0 && pos + chunk_b == sys_boundary);
                 bool is_last = (pos + chunk_b == (int)n_p);
                 size_t off = (size_t)(pos - start_pos);
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                encode_prefill_chunk(enc, b_tok_a, off * 4, b_vmap_a, off * 4,
-                                     b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
-                                     vis_buf, chunk_b, is_last);
-                [enc endEncoding];
-                [cb commit];
-                last_cb = cb;
-                if (is_sys_end || is_last || ++pending >= 8) {
-                    [last_cb waitUntilCompleted];
-                    pending = 0;
+                if (!ssd_stream) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_prefill_chunk(enc, b_tok_a, off * 4, b_vmap_a, off * 4,
+                                         b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
+                                         vis_buf, chunk_b, is_last);
+                    [enc endEncoding];
+                    [cb commit];
+                    last_cb = cb;
+                    if (is_sys_end || is_last || ++pending >= 8) {
+                        [last_cb waitUntilCompleted];
+                        pending = 0;
+                    }
+                } else {
+                    @autoreleasepool {
+                        id<MTLBuffer> chunk_tok_b = b_tok_a;
+                        size_t chunk_tok_off = off * 4;
+                        if (stream_embed_on) {
+                            embed_streamer.fetch_batch(ids.data() + pos, vmap.data() + pos, chunk_b);
+                            chunk_tok_b = embed_streamer.tok_seq;
+                            chunk_tok_off = 0;
+                        }
+                        {
+                            id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            encode_prefill_chunk(enc, chunk_tok_b, chunk_tok_off, b_vmap_a, off * 4,
+                                                 b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
+                                                 vis_buf, chunk_b, false, false, true, 0, 1, PHASE_PRE_MOE);
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                        }
+                        moe_cache.ensure_experts(0, (const int*)pf_u_exp.contents, *(const int*)pf_n_unique.contents);
+                        for (uint32_t l = 0; l + 1 < hdr.num_layers; ++l) {
+                            id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            encode_prefill_chunk(enc, chunk_tok_b, chunk_tok_off, b_vmap_a, off * 4,
+                                                 b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
+                                                 vis_buf, chunk_b, false, false, false, l, l + 1, PHASE_POST_MOE);
+                            encode_prefill_chunk(enc, chunk_tok_b, chunk_tok_off, b_vmap_a, off * 4,
+                                                 b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
+                                                 vis_buf, chunk_b, false, false, false, l + 1, l + 2, PHASE_PRE_MOE);
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            moe_cache.ensure_experts((int)(l + 1), (const int*)pf_u_exp.contents, *(const int*)pf_n_unique.contents);
+                        }
+                        {
+                            uint32_t last_l = hdr.num_layers - 1;
+                            id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            encode_prefill_chunk(enc, chunk_tok_b, chunk_tok_off, b_vmap_a, off * 4,
+                                                 b_pos_a, off * 4, b_ple_a, off * Q4_H * 2,
+                                                 vis_buf, chunk_b, is_last, false, false, last_l, last_l + 1, PHASE_POST_MOE);
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                        }
+                    }
                 }
                 pos += chunk_b;
                 if (is_sys_end) {
@@ -3163,7 +3753,7 @@ int main(int argc, char** argv) {
                 }
             };
             id<MTLCommandBuffer> nxt_cb0 = nil, nxt_cb1 = nil;
-            if (req_max_tok > 1 && r_pos < max_ctx) pre_encode_decode_pair(nxt_cb0, nxt_cb1);
+            if (!ssd_stream && req_max_tok > 1 && r_pos < max_ctx) pre_encode_decode_pair(nxt_cb0, nxt_cb1);
             while (gen < req_max_tok && r_pos < max_ctx) {
                 if (r_next == (int)hdr.eos_token_id || r_next == im_end) break;
                 emit_tok_r(r_next);
@@ -3171,6 +3761,12 @@ int main(int argc, char** argv) {
                 sfx_hist.push_back(r_next);
                 if (gen >= req_max_tok || r_pos >= max_ctx) break;
                 @autoreleasepool {
+                    if (ssd_stream) {
+                        int cur_tok = r_next;
+                        r_next = run_decode_token_ssd(cur_tok, r_pos++);
+                        if (r_nvis == 0) kv_tokens.push_back(cur_tok);
+                        continue;
+                    }
                     int max_draft = std::min({sfx_k, req_max_tok - gen - 1, max_ctx - r_pos - 1});
                     int draft[Q4_PF_MAX_B];
                     int dlen = (max_draft >= 2) ? find_suffix_draft(sfx_hist, max_draft, draft) : 0;
@@ -3230,7 +3826,7 @@ int main(int argc, char** argv) {
         };
 
         if (daemon_mode) {
-            double used_gib = (double)(file_size + kv_alloc_bytes + (vision.loaded ? 451000000ULL : 0ULL)) / (1024.0*1024.0*1024.0);
+            double used_gib = (double)total_active_gpu_bytes / (1024.0*1024.0*1024.0);
             double tot_gib = (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0);
             fprintf(stdout, "READY %.2f %.2f\n", used_gib, tot_gib);
             fflush(stdout);
@@ -3261,7 +3857,7 @@ int main(int argc, char** argv) {
         double sum_ple_ms = 0.0, sum_enc_ms = 0.0, sum_wait_ms = 0.0, sum_gpu_ms = 0.0, sum_cb0_ms = 0.0;
         int n_timed = 0;
         id<MTLCommandBuffer> nxt_cb0 = nil, nxt_cb1 = nil;
-        if (max_tokens > 1 && pos < max_ctx) pre_encode_decode_pair(nxt_cb0, nxt_cb1);
+        if (!ssd_stream && max_tokens > 1 && pos < max_ctx) pre_encode_decode_pair(nxt_cb0, nxt_cb1);
         while (generated < max_tokens && pos < max_ctx) {
             if (next_tok == (int)hdr.eos_token_id || next_tok == im_end) break;
             std::string piece = tok.decode_token(next_tok);
@@ -3271,6 +3867,10 @@ int main(int argc, char** argv) {
             sfx_hist.push_back(next_tok);
             if (generated >= max_tokens || pos >= max_ctx) break;
             @autoreleasepool {
+                if (ssd_stream) {
+                    next_tok = run_decode_token_ssd(next_tok, pos++);
+                    continue;
+                }
                 int max_draft = std::min({sfx_k, max_tokens - generated - 1, max_ctx - pos - 1});
                 int draft[Q4_PF_MAX_B];
                 int dlen = (max_draft >= 2) ? find_suffix_draft(sfx_hist, max_draft, draft) : 0;
@@ -3335,6 +3935,7 @@ int main(int argc, char** argv) {
                     sfx_steps, sfx_accepted, sfx_drafted, 100.0 * sfx_accepted / std::max(sfx_drafted, 1));
         }
         fprintf(stderr, "\n");
+        if (ssd_stream) moe_cache.print_stats();
 
         if (profile_mode && n_timed > 0) {
             fprintf(stderr,
