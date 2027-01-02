@@ -714,6 +714,19 @@ struct MetalEmbedStreamer {
     }
 };
 
+struct HCSlices { VxqRef norm_off, inj_off; QMatSlice down, up; };
+
+struct Qwen4LayerSlices {
+    bool is_full_attn = false;
+    HCSlices ahc, mhc;
+    VxqRef la_A_log, la_dt_bias, la_conv1d, la_norm, la_in_a, la_in_b;
+    QMatSlice la_qkv, la_z, la_out;
+    VxqRef sa_q_norm, sa_k_norm;
+    QMatSlice sa_wq, sa_wk, sa_wv, sa_wo;
+    VxqRef moe_gate, moe_sh_gate;
+    QMatSlice moe_sh_g, moe_sh_u, moe_sh_d, moe_gu, moe_dn;
+};
+
 struct MetalMoeSsdCache {
     struct ExpLoc {
         uint64_t file_off = 0;
@@ -989,19 +1002,6 @@ static QMatSlice assemble_prog_qmat_metal(
     q.i1_off = (tb == 6) ? (sb + (size_t)m.rows * (m.cols / 2)) : 0;
     return q;
 }
-
-struct HCSlices { VxqRef norm_off, inj_off; QMatSlice down, up; };
-
-struct Qwen4LayerSlices {
-    bool is_full_attn = false;
-    HCSlices ahc, mhc;
-    VxqRef la_A_log, la_dt_bias, la_conv1d, la_norm, la_in_a, la_in_b;
-    QMatSlice la_qkv, la_z, la_out;
-    VxqRef sa_q_norm, sa_k_norm;
-    QMatSlice sa_wq, sa_wk, sa_wv, sa_wo;
-    VxqRef moe_gate, moe_sh_gate;
-    QMatSlice moe_sh_g, moe_sh_u, moe_sh_d, moe_gu, moe_dn;
-};
 
 struct NormParams { int D; float eps; };
 struct GemvParams { int M; int K; float cb_scale; int per_slot_x; };
