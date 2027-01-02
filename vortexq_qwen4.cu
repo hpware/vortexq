@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
 #include "vortexq_vision.cuh"
+#include "vortexq_progressive.cuh"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1297,16 +1298,111 @@ static cudaError_t qalloc(void** p, size_t n) {
     if (e != cudaSuccess) return e;
     void* d = nullptr; e = cudaHostGetDevicePointer(&d, *p, 0); *p = d; return e;
 }
+// Progressive Bit-Sliced loader state (active when loading *.p0_q3.vxq)
+struct Qwen4ProgCtx {
+    vxq_prog::ProgressivePlaneSet pset;
+    vxq_prog::ProgressiveConfig cfg{};
+    std::unordered_map<std::string, int> tensor_bits;
+    std::unordered_map<std::string, std::vector<int>> moe_plans;
+    uint8_t* d_stage[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t d_stage_cap[4] = {0, 0, 0, 0};
+
+    uint8_t* ensure_stage(int pid, size_t need) {
+        if (need > d_stage_cap[pid]) {
+            if (d_stage[pid]) cudaFree(d_stage[pid]);
+            CUDA_CHECK(cudaMalloc(&d_stage[pid], need));
+            d_stage_cap[pid] = need;
+        }
+        return d_stage[pid];
+    }
+    void release_scratch() {
+        for (int i = 0; i < 4; ++i) {
+            if (d_stage[i]) { cudaFree(d_stage[i]); d_stage[i] = nullptr; d_stage_cap[i] = 0; }
+        }
+        pset.close_all();
+    }
+};
+static Qwen4ProgCtx g_q4_prog;
+
+static void q4_stage_prog_planes(
+    const uint8_t* mapped, const std::string& name, int rows, int cols,
+    uint64_t p0_off, size_t p0_sz, int target_bits, uint8_t* stg[4],
+    size_t exp_off1 = 0, size_t exp_off2 = 0, size_t exp_off3 = 0) {
+    stg[0] = g_q4_prog.ensure_stage(0, p0_sz);
+    CUDA_CHECK(cudaMemcpy(stg[0], mapped + p0_off, p0_sz, cudaMemcpyHostToDevice));
+    stg[1] = stg[2] = stg[3] = nullptr;
+    int np = g_q4_prog.pset.planes_needed(target_bits);
+    size_t eoffs[4] = {0, exp_off1, exp_off2, exp_off3};
+    std::vector<uint8_t> hbuf;
+    for (int pid = 1; pid < np; ++pid) {
+        const auto& pe = g_q4_prog.pset.dirs[pid].at(name);
+        size_t psz = vxq_prog::plane_payload_nbytes(rows, cols, pid);
+        hbuf.resize(psz);
+        vxq_prog::pread_exact(g_q4_prog.pset.fds[pid], hbuf.data(), psz, (off_t)(pe.offset + eoffs[pid]));
+        stg[pid] = g_q4_prog.ensure_stage(pid, psz);
+        CUDA_CHECK(cudaMemcpy(stg[pid], hbuf.data(), psz, cudaMemcpyHostToDevice));
+    }
+}
+
 static QuantMatrix upload_qmat(const uint8_t* base, const TensorMeta& m) {
     QuantMatrix q;
     q.qtype = m.qtype; q.rows = m.rows; q.cols = m.cols;
     size_t n_groups = (size_t)m.cols / GROUP_SIZE;
     bool is_u8 = (m.qtype & TYPE_U8_BIT) != 0;
-    int base_qt = m.qtype & ~TYPE_U8_BIT;
+    int base_qt = m.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
     size_t s_bytes = (size_t)m.rows * n_groups * sizeof(half);
     size_t bmax_bytes = ((size_t)m.rows / 16) * sizeof(half);
     size_t su8_bytes = (size_t)m.rows * n_groups;
     const uint8_t* p = base + m.offset;
+    if (vxq_prog::is_prog_qtype(m.qtype)) {
+        int tb = g_q4_prog.tensor_bits.count(m.name) ? g_q4_prog.tensor_bits[m.name] : g_q4_prog.pset.max_avail_bits;
+        bool symm = vxq_prog::is_prog_symm(m.qtype);
+        uint8_t* stg[4] = {};
+        q4_stage_prog_planes(base, m.name, m.rows, m.cols, m.offset, m.nbytes, tb, stg);
+        size_t gsz = vxq_prog::gpu_mat_nbytes(m.rows, m.cols, tb);
+        uint8_t* gp = nullptr;
+        CUDA_CHECK(qalloc((void**)&gp, gsz));
+        vxq_prog::launch_gpu_assemble_matrix(m.rows, m.cols, tb, stg[0], stg[1], stg[2], stg[3], gp, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        q.qtype = vxq_prog::bits_to_prog_qtype(tb, symm);
+        q.s0 = (half*)gp;
+        q.i0 = gp + s_bytes;
+        q.i1 = (tb == 6) ? (gp + s_bytes + (size_t)m.rows * (m.cols / 2)) : nullptr;
+        return q;
+    } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+        const auto& pl = g_q4_prog.moe_plans.at(m.name);
+        bool symm = vxq_prog::is_prog_symm(m.qtype);
+        int m_e = m.rows / Q4_E;
+        size_t exp_p0_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 0);
+        size_t exp_p1_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 1);
+        size_t exp_p2_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 2);
+        size_t exp_p3_sz = vxq_prog::plane_payload_nbytes(m_e, m.cols, 3);
+        struct ProgExpMeta { uint64_t byte_off; uint32_t qtype; uint32_t pad; };
+        std::vector<ProgExpMeta> h_meta(Q4_E);
+        size_t cur_off = ((size_t)Q4_E * sizeof(ProgExpMeta) + 63ULL) & ~63ULL;
+        for (int e = 0; e < Q4_E; ++e) {
+            h_meta[e].byte_off = cur_off;
+            h_meta[e].qtype = (uint32_t)vxq_prog::bits_to_prog_qtype(pl[e], symm);
+            h_meta[e].pad = 0;
+            cur_off += (vxq_prog::gpu_mat_nbytes(m_e, m.cols, pl[e]) + 63ULL) & ~63ULL;
+        }
+        uint8_t* gp = nullptr;
+        CUDA_CHECK(qalloc((void**)&gp, cur_off));
+        CUDA_CHECK(cudaMemcpy(gp, h_meta.data(), h_meta.size() * sizeof(ProgExpMeta), cudaMemcpyHostToDevice));
+        for (int e = 0; e < Q4_E; ++e) {
+            uint8_t* stg[4] = {};
+            q4_stage_prog_planes(
+                base, m.name, m_e, m.cols,
+                m.offset + (uint64_t)e * exp_p0_sz, exp_p0_sz, pl[e], stg,
+                (size_t)e * exp_p1_sz, (size_t)e * exp_p2_sz, (size_t)e * exp_p3_sz);
+            vxq_prog::launch_gpu_assemble_matrix(
+                m_e, m.cols, pl[e], stg[0], stg[1], stg[2], stg[3], gp + h_meta[e].byte_off, 0);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        q.qtype = TYPE_MOE_MIXED;
+        q.raw = gp;
+        return q;
+    }
     if (base_qt == TYPE_VQ15) {
         size_t b_bytes = (size_t)m.rows * n_groups * 16;
         size_t sym_bytes = (size_t)m.rows * n_groups * 8;
@@ -1424,8 +1520,17 @@ static void launch_embed_hc4(
 static void launch_lmhead(
     const QuantMatrix& w, int V, const int* cb4_i1, float cb4_sc,
     const int4* x4, const float* xsc, float* logits, cudaStream_t s) {
-    int bqt = w.qtype & ~TYPE_U8_BIT;
-    if (bqt == TYPE_BF16) {
+    bool symm = vxq_prog::is_prog_symm(w.qtype);
+    int bqt = w.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
+    if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        vxq_prog::prog_q3_dp4a_gemm_kernel<float, 1><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, symm, w.s0, (const uint32_t*)w.i0, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        vxq_prog::prog_q4_dp4a_gemm_kernel<float, 1><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, symm, w.s0, (const int2*)w.i0, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        vxq_prog::prog_q6_dp4a_gemm_kernel<float, 1><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, symm, w.s0, (const int2*)w.i0, (const uint32_t*)w.i1, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        vxq_prog::prog_q8_dp4a_gemm_kernel<float, 1><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, symm, w.s0, (const int4*)w.i0, x4, xsc, logits);
+    } else if (bqt == TYPE_BF16) {
         bf16_i8_gemv_kernel<float><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, (const uint2*)w.raw, x4, xsc, logits);
     } else if (bqt == TYPE_Q8) {
         q8_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, s>>>(V, Q4_H, w.s0, (const int4*)w.i0, x4, xsc, logits);
@@ -1442,8 +1547,17 @@ static void launch_lmhead(
 static void launch_lmhead_batch(
     int B, const QuantMatrix& w, int V, const int* cb4_i1, float cb4_sc,
     const int4* x4, const float* xsc, float* logits, cudaStream_t s) {
-    int bqt = w.qtype & ~TYPE_U8_BIT;
-    if (bqt == TYPE_BF16) {
+    bool symm = vxq_prog::is_prog_symm(w.qtype);
+    int bqt = w.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
+    if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        vxq_prog::prog_q3_dp4a_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, symm, w.s0, (const uint32_t*)w.i0, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        vxq_prog::prog_q4_dp4a_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, symm, w.s0, (const int2*)w.i0, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        vxq_prog::prog_q6_dp4a_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, symm, w.s0, (const int2*)w.i0, (const uint32_t*)w.i1, x4, xsc, logits);
+    } else if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        vxq_prog::prog_q8_dp4a_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, symm, w.s0, (const int4*)w.i0, x4, xsc, logits);
+    } else if (bqt == TYPE_BF16) {
         bf16_i8_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, (const uint2*)w.raw, x4, xsc, logits);
     } else if (bqt == TYPE_Q8) {
         q8_dp4a_batch_kernel<float, 4><<<(V + 7) / 8, 256, 0, s>>>(B, V, Q4_H, w.s0, (const int4*)w.i0, x4, xsc, logits);
@@ -1474,7 +1588,24 @@ static void launch_lmhead_argmax(
 static void launch_vq4(
     const QuantMatrix& w, const int* cb4_i1, float cb4_sc,
     const int4* x4, const float* xsc, half* out, cudaStream_t s) {
-    int bqt = w.qtype & ~TYPE_U8_BIT;
+    bool symm = vxq_prog::is_prog_symm(w.qtype);
+    int bqt = w.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
+    if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        vxq_prog::prog_q3_dp4a_gemm_kernel<half, 1><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, symm, w.s0, (const uint32_t*)w.i0, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        vxq_prog::prog_q4_dp4a_gemm_kernel<half, 1><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, symm, w.s0, (const int2*)w.i0, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        vxq_prog::prog_q6_dp4a_gemm_kernel<half, 1><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, symm, w.s0, (const int2*)w.i0, (const uint32_t*)w.i1, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        vxq_prog::prog_q8_dp4a_gemm_kernel<half, 1><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, symm, w.s0, (const int4*)w.i0, x4, xsc, out);
+        return;
+    }
     if (bqt == TYPE_BF16) {
         bf16_i8_gemv_kernel<half><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, (const uint2*)w.raw, x4, xsc, out);
         return;
@@ -1511,7 +1642,24 @@ static void launch_vq4(
 static void launch_vq4_batch(
     int B, const QuantMatrix& w, const int* cb4_i1, float cb4_sc,
     const int4* x4, const float* xsc, half* out, cudaStream_t s) {
-    int bqt = w.qtype & ~TYPE_U8_BIT;
+    bool symm = vxq_prog::is_prog_symm(w.qtype);
+    int bqt = w.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
+    if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        vxq_prog::prog_q3_dp4a_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, symm, w.s0, (const uint32_t*)w.i0, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        vxq_prog::prog_q4_dp4a_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, symm, w.s0, (const int2*)w.i0, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        vxq_prog::prog_q6_dp4a_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, symm, w.s0, (const int2*)w.i0, (const uint32_t*)w.i1, x4, xsc, out);
+        return;
+    }
+    if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        vxq_prog::prog_q8_dp4a_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, symm, w.s0, (const int4*)w.i0, x4, xsc, out);
+        return;
+    }
     if (bqt == TYPE_BF16) {
         bf16_i8_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, (const uint2*)w.raw, x4, xsc, out);
         return;
@@ -1599,8 +1747,8 @@ static bool bpf_launch(int qt, bool u8, bool moe, int nj, dim3 grid, int threads
     return false;
 }
 static void bpf_dense(int B, const QuantMatrix& w, const int* cb4_i1, float cb4_sc, const void* x, const float* xsc, half* out, cudaStream_t s) {
-    int bqt = w.qtype & ~TYPE_U8_BIT;
-    if (bqt == TYPE_BF16 || bqt == TYPE_Q8 || bqt == TYPE_VQ6) {
+    int bqt = w.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT);
+    if (bqt == TYPE_BF16 || bqt == TYPE_Q8 || bqt == TYPE_VQ6 || vxq_prog::is_prog_qtype(w.qtype)) {
         launch_vq4_batch(B, w, cb4_i1, cb4_sc, (const int4*)x, xsc, out, s);
         return;
     }
@@ -1748,6 +1896,13 @@ int main(int argc, char** argv) {
         else if (a == "--bench-decode" && i + 1 < argc) bench_decode = argv[++i];
         else if (a == "--bench-streams" && i + 1 < argc) bench_streams = atoi(argv[++i]);
         else if (a == "--bench-steps" && i + 1 < argc) bench_steps = std::max(4, atoi(argv[++i]));
+        else if (a == "--bits" && i + 1 < argc) g_q4_prog.cfg.default_bits = atoi(argv[++i]);
+        else if (a == "--dense-bits" && i + 1 < argc) g_q4_prog.cfg.dense_bits = atoi(argv[++i]);
+        else if (a == "--lm-head-bits" && i + 1 < argc) g_q4_prog.cfg.lm_head_bits = atoi(argv[++i]);
+        else if (a == "--moe-hot-bits" && i + 1 < argc) g_q4_prog.cfg.moe_hot_bits = atoi(argv[++i]);
+        else if (a == "--moe-cold-bits" && i + 1 < argc) g_q4_prog.cfg.moe_cold_bits = atoi(argv[++i]);
+        else if (a == "--moe-hot-frac" && i + 1 < argc) g_q4_prog.cfg.moe_hot_frac = (float)atof(argv[++i]);
+        else if (a == "--vram-budget-gb" && i + 1 < argc) g_q4_prog.cfg.vram_budget_gb = atof(argv[++i]);
     }
     if (kv_grow && (!vq6_on || vq6_ram_cap_mb > 0 || vq6_disk_mb > 0)) {
         fprintf(stderr, "[VQ6] --kv-grow needs --vram-cap-mb and does not combine with the SSD tier (--ram-cap-mb/--disk-mb)\n");
@@ -1849,9 +2004,92 @@ int main(int argc, char** argv) {
     for (auto& m : metas) tmap[m.name] = m;
 
     bool mixed_offload = false;
-    if (vq6_on && tmap.count("L0.moe.gu") && tmap.at("L0.moe.gu").qtype == TYPE_MOE_MIXED) {
+    if (vq6_on && tmap.count("L0.moe.gu") &&
+        (tmap.at("L0.moe.gu").qtype == TYPE_MOE_MIXED || vxq_prog::is_moe_prog_qtype(tmap.at("L0.moe.gu").qtype))) {
         mixed_offload = true;
         vq6_on = false;
+    }
+
+    // Auto-discover companion progressive bit-planes (.p1_q4, .p2_q6, .p3_q8) next to .p0_q3.vxq
+    if (vxq_prog::ProgressivePlaneSet::has_p0_suffix(model_path)) {
+        uint64_t ck = vxq_prog::fnv1a64_update(vxq_prog::FNV1A64_INIT, mapped + hdr.codebook_offset + 2048, 1024);
+        for (const auto& m : metas) {
+            if (vxq_prog::is_prog_qtype(m.qtype) || vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                ck = vxq_prog::fnv1a64_tensor_meta(ck, m.name, (uint32_t)m.rows, (uint32_t)m.cols);
+            }
+        }
+        g_q4_prog.pset.open_companions(model_path, ck);
+        fprintf(stderr, "[VortexQ-Prog] Opened progressive planes (max available = Q%d)\n", g_q4_prog.pset.max_avail_bits);
+
+        // Compute per-layer MoE expert salience from router weights L{l}.moe.gate
+        std::unordered_map<int, std::vector<float>> layer_sal;
+        for (uint32_t l = 0; l < hdr.num_layers; ++l) {
+            std::string gk = "L" + std::to_string(l) + ".moe.gate";
+            auto it = tmap.find(gk);
+            if (it == tmap.end()) continue;
+            const half* gw = (const half*)(mapped + it->second.offset);
+            std::vector<float> sal(Q4_E, 1.0f);
+            for (int e = 0; e < Q4_E; ++e) {
+                double sq = 0.0;
+                for (int k = 0; k < it->second.cols; ++k) {
+                    float fv = __half2float(gw[(size_t)e * it->second.cols + k]);
+                    sq += (double)fv * fv;
+                }
+                sal[e] = (float)std::sqrt(sq);
+            }
+            layer_sal[(int)l] = std::move(sal);
+        }
+
+        if (g_q4_prog.cfg.vram_budget_gb > 0.0) {
+            size_t budget = (size_t)(g_q4_prog.cfg.vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            size_t fixed_b = 0;
+            std::vector<vxq_prog::BudgetTarget> tgts;
+            struct Ref { std::string name; int e; size_t idx; };
+            std::vector<Ref> refs;
+            for (const auto& m : metas) {
+                if (vxq_prog::is_prog_qtype(m.qtype)) {
+                    int prio = (m.name == "lm_head" || m.name == "embed_tokens") ? 0 : 1;
+                    refs.push_back({m.name, -1, tgts.size()});
+                    tgts.push_back({m.rows, m.cols, prio, 1.0f, 3});
+                } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                    int li = (m.name[0] == 'L') ? atoi(m.name.c_str() + 1) : -1;
+                    const float* sal = layer_sal.count(li) ? layer_sal[li].data() : nullptr;
+                    int m_e = m.rows / Q4_E;
+                    for (int e = 0; e < Q4_E; ++e) {
+                        refs.push_back({m.name, e, tgts.size()});
+                        tgts.push_back({m_e, m.cols, 2, sal ? sal[e] : 1.0f, 3});
+                    }
+                } else {
+                    fixed_b += m.nbytes;
+                }
+            }
+            vxq_prog::solve_vram_budget(tgts, fixed_b, budget, g_q4_prog.pset.max_avail_bits);
+            for (const auto& r : refs) {
+                if (r.e < 0) g_q4_prog.tensor_bits[r.name] = tgts[r.idx].assigned_bits;
+                else {
+                    auto& vec = g_q4_prog.moe_plans[r.name];
+                    if ((int)vec.size() != Q4_E) vec.assign(Q4_E, 3);
+                    vec[r.e] = tgts[r.idx].assigned_bits;
+                }
+            }
+        } else {
+            int max_b = g_q4_prog.pset.max_avail_bits;
+            int def_b = vxq_prog::clamp_prog_bits(g_q4_prog.cfg.default_bits, max_b);
+            int den_b = vxq_prog::clamp_prog_bits(g_q4_prog.cfg.dense_bits > 0 ? g_q4_prog.cfg.dense_bits : def_b, max_b);
+            int lm_b  = vxq_prog::clamp_prog_bits(g_q4_prog.cfg.lm_head_bits > 0 ? g_q4_prog.cfg.lm_head_bits : den_b, max_b);
+            int emb_b = vxq_prog::clamp_prog_bits(g_q4_prog.cfg.embed_bits > 0 ? g_q4_prog.cfg.embed_bits : den_b, max_b);
+            for (const auto& m : metas) {
+                if (vxq_prog::is_prog_qtype(m.qtype)) {
+                    if (m.name == "lm_head") g_q4_prog.tensor_bits[m.name] = lm_b;
+                    else if (m.name == "embed_tokens") g_q4_prog.tensor_bits[m.name] = emb_b;
+                    else g_q4_prog.tensor_bits[m.name] = den_b;
+                } else if (vxq_prog::is_moe_prog_qtype(m.qtype)) {
+                    int li = (m.name[0] == 'L') ? atoi(m.name.c_str() + 1) : -1;
+                    const float* sal = layer_sal.count(li) ? layer_sal[li].data() : nullptr;
+                    g_q4_prog.moe_plans[m.name] = vxq_prog::plan_moe_expert_bits(Q4_E, sal, g_q4_prog.cfg, max_b);
+                }
+            }
+        }
     }
     if (vq6_on && (!mtp_path.empty() || !dflash_path.empty())) {
         fprintf(stderr, "[VQ6] --offload does not combine with --mtp/--dflash\n");
@@ -1921,6 +2159,7 @@ int main(int argc, char** argv) {
             lw.moe_dn = upload_qmat(mapped, tmap.at(p + "moe.dn"));
         }
     }
+    if (g_q4_prog.pset.is_progressive) g_q4_prog.release_scratch();
     VQ6Offload vq6;
     vq6.L = (int)hdr.num_layers; vq6.R = vq6_ring; vq6.P = vq6_pred; vq6.CB = vq6_cb;
     vq6.disk_budget = (size_t)vq6_disk_mb << 20; vq6.dmax = vq6_disk_max; vq6.dc_slots = vq6_disk_cache;

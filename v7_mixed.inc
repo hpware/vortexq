@@ -43,14 +43,15 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_kernel(
     int expert = topk_ids[slot];
     ExpMeta meta = ((const ExpMeta*)raw_base)[expert];
     const uint8_t* ep = raw_base + meta.byte_off;
-    int bqt = (int)(meta.qtype & ~TYPE_U8_BIT);
+    bool prog_symm = (meta.qtype & vxq_prog::TYPE_PROG_SYMM_BIT) != 0;
+    int bqt = (int)(meta.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT));
 
     __shared__ int sm_cb4[256];
     __shared__ int2 sm_cb8[256];
     if (bqt == TYPE_VQ15) {
         sm_cb8[tid] = cb8_i2[tid];
         __syncthreads();
-    } else if (bqt != TYPE_Q8 && bqt != TYPE_BF16) {
+    } else if (bqt != TYPE_Q8 && bqt != TYPE_BF16 && !vxq_prog::is_prog_qtype(bqt)) {
         sm_cb4[tid] = cb4_i1[tid];
         __syncthreads();
     }
@@ -223,6 +224,96 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_kernel(
             acc0 = fmaf(s0, (float)d0, acc0);
             acc1 = fmaf(s1, (float)d1, acc1);
         }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        out_scale = 1.0f;
+        int n32 = K >> 5;
+        float neg_bias = prog_symm ? -112.5f : -112.0f;
+        const half* s0_p = (const half*)ep;
+        const uint32_t* p0_p = (const uint32_t*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const uint32_t* rp0 = p0_p + (size_t)row0 * (size_t)n32 * 3;
+        const uint32_t* rp1 = rp0 + (size_t)n32 * 3;
+        for (int i32 = lane; i32 < n32; i32 += 32) {
+            int4 xa = __ldg(x4 + i32 * 2 + 0), xb = __ldg(x4 + i32 * 2 + 1);
+            float xsc = __ldg(xsc_p + (i32 >> 3));
+            uint32_t v0, v1, v2, v3, v4, v5, v6, v7, w0, w1, w2, w3, w4, w5, w6, w7;
+            vxq_prog::unpack_p0_32(__ldg(rp0 + i32 * 3 + 0), __ldg(rp0 + i32 * 3 + 1), __ldg(rp0 + i32 * 3 + 2),
+                                   v0, v1, v2, v3, v4, v5, v6, v7);
+            vxq_prog::unpack_p0_32(__ldg(rp1 + i32 * 3 + 0), __ldg(rp1 + i32 * 3 + 1), __ldg(rp1 + i32 * 3 + 2),
+                                   w0, w1, w2, w3, w4, w5, w6, w7);
+            int xsum = dp4a(0x01010101, xa.x, dp4a(0x01010101, xa.y, dp4a(0x01010101, xa.z, dp4a(0x01010101, xa.w,
+                       dp4a(0x01010101, xb.x, dp4a(0x01010101, xb.y, dp4a(0x01010101, xb.z, dp4a(0x01010101, xb.w, 0))))))));
+            int d0 = dp4a((int)v0, xa.x, dp4a((int)v1, xa.y, dp4a((int)v2, xa.z, dp4a((int)v3, xa.w,
+                     dp4a((int)v4, xb.x, dp4a((int)v5, xb.y, dp4a((int)v6, xb.z, dp4a((int)v7, xb.w, 0))))))));
+            int d1 = dp4a((int)w0, xa.x, dp4a((int)w1, xa.y, dp4a((int)w2, xa.z, dp4a((int)w3, xa.w,
+                     dp4a((int)w4, xb.x, dp4a((int)w5, xb.y, dp4a((int)w6, xb.z, dp4a((int)w7, xb.w, 0))))))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (i32 >> 2))) * xsc, fmaf(32.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (i32 >> 2))) * xsc, fmaf(32.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -120.5f : -120.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int2* rq0 = q4_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int2 p0v = __ldg(rq0 + idx), p1v = __ldg(rq0 + n_u32 + idx);
+            uint32_t u0a = (uint32_t)p0v.x & 0x0F0F0F0Fu, u0b = ((uint32_t)p0v.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t u0c = (uint32_t)p0v.y & 0x0F0F0F0Fu, u0d = ((uint32_t)p0v.y >> 4) & 0x0F0F0F0Fu;
+            uint32_t u1a = (uint32_t)p1v.x & 0x0F0F0F0Fu, u1b = ((uint32_t)p1v.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t u1c = (uint32_t)p1v.y & 0x0F0F0F0Fu, u1d = ((uint32_t)p1v.y >> 4) & 0x0F0F0F0Fu;
+            int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            int d0 = dp4a((int)u0a, xv.x, dp4a((int)u0b, xv.y, dp4a((int)u0c, xv.z, dp4a((int)u0d, xv.w, 0))));
+            int d1 = dp4a((int)u1a, xv.x, dp4a((int)u1b, xv.y, dp4a((int)u1c, xv.z, dp4a((int)u1d, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(16.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(16.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -126.5f : -126.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const uint32_t* p2_p = (const uint32_t*)((const uint8_t*)q4_p + (size_t)M * (K >> 1));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int2* rq0 = q4_p + (size_t)row0 * n_u32;
+        const uint32_t* rp2 = p2_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int2 p0v = __ldg(rq0 + idx), p1v = __ldg(rq0 + n_u32 + idx);
+            uint32_t w2_0 = __ldg(rp2 + idx), w2_1 = __ldg(rp2 + n_u32 + idx);
+            uint32_t u0a, u0b, u0c, u0d, u1a, u1b, u1c, u1d;
+            vxq_prog::unpack_q6_16((uint32_t)p0v.x, (uint32_t)p0v.y, w2_0, u0a, u0b, u0c, u0d);
+            vxq_prog::unpack_q6_16((uint32_t)p1v.x, (uint32_t)p1v.y, w2_1, u1a, u1b, u1c, u1d);
+            int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            int d0 = dp4a((int)u0a, xv.x, dp4a((int)u0b, xv.y, dp4a((int)u0c, xv.z, dp4a((int)u0d, xv.w, 0))));
+            int d1 = dp4a((int)u1a, xv.x, dp4a((int)u1b, xv.y, dp4a((int)u1c, xv.z, dp4a((int)u1d, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(4.0f, (float)d0, neg_bias * (float)xsum), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(4.0f, (float)d1, neg_bias * (float)xsum), acc1);
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float bias = prog_symm ? 0.0f : 0.5f;
+        const half* s0_p = (const half*)ep;
+        const int4* q_p = (const int4*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs0 = s0_p + (size_t)row0 * n_groups;
+        const int4* rq0 = q_p + (size_t)row0 * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 xv = __ldg(x4 + idx);
+            float xsc = __ldg(xsc_p + (idx >> 4));
+            int4 w0 = __ldg(rq0 + idx), w1 = __ldg(rq0 + n_u32 + idx);
+            int d0 = dp4a(w0.x, xv.x, dp4a(w0.y, xv.y, dp4a(w0.z, xv.z, dp4a(w0.w, xv.w, 0))));
+            int d1 = dp4a(w1.x, xv.x, dp4a(w1.y, xv.y, dp4a(w1.z, xv.z, dp4a(w1.w, xv.w, 0))));
+            int xsum = prog_symm ? 0 : dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+            acc0 = fmaf(__half2float(__ldg(rs0 + (idx >> 3))) * xsc, fmaf(bias, (float)xsum, (float)d0), acc0);
+            acc1 = fmaf(__half2float(__ldg(rs0 + n_groups + (idx >> 3))) * xsc, fmaf(bias, (float)xsum, (float)d1), acc1);
+        }
     } else if (bqt == TYPE_BF16) {
         out_scale = 1.0f;
         int n_u32 = K >> 4;
@@ -266,14 +357,15 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_grouped_kernel(
     int expert = u_exp[uid], off0 = u_off[uid], total_cnt = u_cnt[uid];
     ExpMeta meta = ((const ExpMeta*)raw_base)[expert];
     const uint8_t* ep = raw_base + meta.byte_off;
-    int bqt = (int)(meta.qtype & ~TYPE_U8_BIT);
+    bool prog_symm = (meta.qtype & vxq_prog::TYPE_PROG_SYMM_BIT) != 0;
+    int bqt = (int)(meta.qtype & ~(TYPE_U8_BIT | vxq_prog::TYPE_PROG_SYMM_BIT));
 
     __shared__ int sm_cb4[256];
     __shared__ int2 sm_cb8[256];
     if (bqt == TYPE_VQ15) {
         sm_cb8[tid] = cb8_i2[tid];
         __syncthreads();
-    } else if (bqt != TYPE_Q8 && bqt != TYPE_BF16) {
+    } else if (bqt != TYPE_Q8 && bqt != TYPE_BF16 && !vxq_prog::is_prog_qtype(bqt)) {
         sm_cb4[tid] = cb4_i1[tid];
         __syncthreads();
     }
@@ -433,6 +525,98 @@ __global__ void __launch_bounds__(256) moe_mixed_dp4a_grouped_kernel(
                 float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
                 int d = dp4a(wv.x, xv.x, dp4a(wv.y, xv.y, dp4a(wv.z, xv.z, dp4a(wv.w, xv.w, 0))));
                 acc[j] = fmaf(s * xsc, (float)d, acc[j]);
+            }
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q3) {
+        out_scale = 1.0f;
+        int n32 = K >> 5, n16 = K >> 4;
+        float neg_bias = prog_symm ? -112.5f : -112.0f;
+        const half* s0_p = (const half*)ep;
+        const uint32_t* p0_p = (const uint32_t*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs = s0_p + (size_t)row * n_groups;
+        const uint32_t* rp = p0_p + (size_t)row * (size_t)n32 * 3;
+        for (int i32 = lane; i32 < n32; i32 += 32) {
+            uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
+            vxq_prog::unpack_p0_32(__ldg(rp + i32 * 3 + 0), __ldg(rp + i32 * 3 + 1), __ldg(rp + i32 * 3 + 2),
+                                   v0, v1, v2, v3, v4, v5, v6, v7);
+            float s = __half2float(__ldg(rs + (i32 >> 2)));
+            VQ6_BLOOP(j, cnt, MAXB) {
+                int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+                int4 xa = __ldg(x_i8_all + (size_t)x_idx * n16 + i32 * 2 + 0);
+                int4 xb = __ldg(x_i8_all + (size_t)x_idx * n16 + i32 * 2 + 1);
+                float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (i32 >> 3));
+                int xsum = dp4a(0x01010101, xa.x, dp4a(0x01010101, xa.y, dp4a(0x01010101, xa.z, dp4a(0x01010101, xa.w,
+                           dp4a(0x01010101, xb.x, dp4a(0x01010101, xb.y, dp4a(0x01010101, xb.z, dp4a(0x01010101, xb.w, 0))))))));
+                int d = dp4a((int)v0, xa.x, dp4a((int)v1, xa.y, dp4a((int)v2, xa.z, dp4a((int)v3, xa.w,
+                        dp4a((int)v4, xb.x, dp4a((int)v5, xb.y, dp4a((int)v6, xb.z, dp4a((int)v7, xb.w, 0))))))));
+                acc[j] = fmaf(s * xsc, fmaf(32.0f, (float)d, neg_bias * (float)xsum), acc[j]);
+            }
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q4) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -120.5f : -120.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs = s0_p + (size_t)row * n_groups;
+        const int2* rq = q4_p + (size_t)row * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int2 pv = __ldg(rq + idx);
+            uint32_t ua = (uint32_t)pv.x & 0x0F0F0F0Fu, ub = ((uint32_t)pv.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t uc = (uint32_t)pv.y & 0x0F0F0F0Fu, ud = ((uint32_t)pv.y >> 4) & 0x0F0F0F0Fu;
+            float s = __half2float(__ldg(rs + (idx >> 3)));
+            VQ6_BLOOP(j, cnt, MAXB) {
+                int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+                int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
+                float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
+                int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+                int d = dp4a((int)ua, xv.x, dp4a((int)ub, xv.y, dp4a((int)uc, xv.z, dp4a((int)ud, xv.w, 0))));
+                acc[j] = fmaf(s * xsc, fmaf(16.0f, (float)d, neg_bias * (float)xsum), acc[j]);
+            }
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q6) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float neg_bias = prog_symm ? -126.5f : -126.0f;
+        const half* s0_p = (const half*)ep;
+        const int2* q4_p = (const int2*)(ep + (size_t)M * n_groups * sizeof(half));
+        const uint32_t* p2_p = (const uint32_t*)((const uint8_t*)q4_p + (size_t)M * (K >> 1));
+        const half* rs = s0_p + (size_t)row * n_groups;
+        const int2* rq = q4_p + (size_t)row * n_u32;
+        const uint32_t* rp2 = p2_p + (size_t)row * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int2 pv = __ldg(rq + idx);
+            uint32_t w2 = __ldg(rp2 + idx);
+            uint32_t ua, ub, uc, ud;
+            vxq_prog::unpack_q6_16((uint32_t)pv.x, (uint32_t)pv.y, w2, ua, ub, uc, ud);
+            float s = __half2float(__ldg(rs + (idx >> 3)));
+            VQ6_BLOOP(j, cnt, MAXB) {
+                int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+                int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
+                float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
+                int xsum = dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+                int d = dp4a((int)ua, xv.x, dp4a((int)ub, xv.y, dp4a((int)uc, xv.z, dp4a((int)ud, xv.w, 0))));
+                acc[j] = fmaf(s * xsc, fmaf(4.0f, (float)d, neg_bias * (float)xsum), acc[j]);
+            }
+        }
+    } else if (bqt == vxq_prog::TYPE_PROG_Q8) {
+        out_scale = 1.0f;
+        int n_u32 = K >> 4;
+        float bias = prog_symm ? 0.0f : 0.5f;
+        const half* s0_p = (const half*)ep;
+        const int4* q_p = (const int4*)(ep + (size_t)M * n_groups * sizeof(half));
+        const half* rs = s0_p + (size_t)row * n_groups;
+        const int4* rq = q_p + (size_t)row * n_u32;
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            int4 wv = __ldg(rq + idx);
+            float s = __half2float(__ldg(rs + (idx >> 3)));
+            VQ6_BLOOP(j, cnt, MAXB) {
+                int x_idx = per_bs_x ? bs_list[j] : (bs_list[j] / Q4_TOPK);
+                int4 xv = __ldg(x_i8_all + (size_t)x_idx * n_u32 + idx);
+                float xsc = __ldg(x_sc_all + (size_t)x_idx * n_blks + (idx >> 4));
+                int d = dp4a(wv.x, xv.x, dp4a(wv.y, xv.y, dp4a(wv.z, xv.z, dp4a(wv.w, xv.w, 0))));
+                int xsum = prog_symm ? 0 : dp4a(0x01010101, xv.x, dp4a(0x01010101, xv.y, dp4a(0x01010101, xv.z, dp4a(0x01010101, xv.w, 0))));
+                acc[j] = fmaf(s * xsc, fmaf(bias, (float)xsum, (float)d), acc[j]);
             }
         }
     } else if (bqt == TYPE_BF16) {
