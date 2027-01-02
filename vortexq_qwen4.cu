@@ -1457,6 +1457,20 @@ static void launch_lmhead_batch(
     }
 }
 
+static void launch_lmhead_argmax(
+    const QuantMatrix& w, int V, const int* cb4_i1, float cb4_sc,
+    const int4* x4, const float* xsc, float* logits, float* am_v, int* am_i, int* out_tok, cudaStream_t s) {
+    int bqt = w.qtype & ~TYPE_U8_BIT;
+    if (bqt == TYPE_Q8) {
+        q8_dp4a_lmhead_argmax_stage1_kernel<<<256, 256, 0, s>>>(V, w.s0, (const int4*)w.i0, x4, xsc, am_v, am_i);
+        q8_lmhead_argmax_stage2_kernel<<<1, 256, 0, s>>>(am_v, am_i, 256, out_tok);
+        return;
+    }
+    launch_lmhead(w, V, cb4_i1, cb4_sc, x4, xsc, logits, s);
+    argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, s>>>(logits, V, am_v, am_i);
+    argmax_stage2_kernel<<<1, 32, 0, s>>>(am_v, am_i, out_tok);
+}
+
 static void launch_vq4(
     const QuantMatrix& w, const int* cb4_i1, float cb4_sc,
     const int4* x4, const float* xsc, half* out, cudaStream_t s) {
@@ -1466,7 +1480,15 @@ static void launch_vq4(
         return;
     }
     if (bqt == TYPE_Q8) {
-        q8_dp4a_gemv_kernel<half><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
+        if (w.cols == 256) {
+            q8_dp4a_gemv_k256_kernel<half><<<(w.rows + 31) / 32, 256, 0, s>>>(w.rows, w.s0, (const int4*)w.i0, x4, xsc, out);
+        } else if (w.rows <= 256 && w.cols >= 4096) {
+            q8_dp4a_gemv_wide_kernel<half, 4><<<(w.rows + 1) / 2, 256, 0, s>>>(w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
+        } else if (w.rows <= 512 && w.cols >= 2048) {
+            q8_dp4a_gemv_wide_kernel<half, 2><<<(w.rows + 3) / 4, 256, 0, s>>>(w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
+        } else {
+            q8_dp4a_gemv_kernel<half><<<(w.rows + 15) / 16, 256, 0, s>>>(w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
+        }
         return;
     }
     if (bqt == TYPE_VQ6) {
@@ -1495,7 +1517,8 @@ static void launch_vq4_batch(
         return;
     }
     if (bqt == TYPE_Q8) {
-        q8_dp4a_batch_kernel<half, 16><<<(w.rows + 7) / 8, 256, 0, s>>>(B, w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
+        int n_cta = (w.cols == 256) ? ((w.rows + 15) / 16) : ((w.rows + 7) / 8);
+        q8_dp4a_batch_kernel<half, 16><<<n_cta, 256, 0, s>>>(B, w.rows, w.cols, w.s0, (const int4*)w.i0, x4, xsc, out);
         return;
     }
     if (bqt == TYPE_VQ6) {
@@ -1519,6 +1542,38 @@ static void launch_vq4_batch(
 }
 
 #include "vortexq_dflash2.cuh"
+static void launch_lmhead_batch_argmax(
+    int B, const QuantMatrix& w, int V, const int* cb4_i1, float cb4_sc,
+    const int4* x4, const float* xsc, float* logits_1tok,
+    float* df_am_v, int* df_am_i, float* s1_am_v, int* s1_am_i, int* out_toks, cudaStream_t s) {
+    int bqt = w.qtype & ~TYPE_U8_BIT;
+    if (bqt == TYPE_Q8) {
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int nb = std::min(8, B - b0);
+            q8_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, s>>>(
+                nb, V, w.s0, (const int4*)w.i0, x4 + (size_t)b0 * 128, xsc + (size_t)b0 * 8,
+                df_am_v + (size_t)b0 * DF_LM_CTAS, df_am_i + (size_t)b0 * DF_LM_CTAS);
+        }
+        df_batch_argmax_stage2_kernel<<<B, 128, 0, s>>>(df_am_v, df_am_i, DF_LM_CTAS, out_toks);
+        return;
+    }
+    if (bqt == TYPE_VQ4) {
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int nb = std::min(8, B - b0);
+            vq4_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, s>>>(
+                nb, V, w.s0, w.s1, (const uint32_t*)w.i0, (const uint32_t*)w.i1,
+                cb4_i1, cb4_sc, x4 + (size_t)b0 * 128, xsc + (size_t)b0 * 8,
+                df_am_v + (size_t)b0 * DF_LM_CTAS, df_am_i + (size_t)b0 * DF_LM_CTAS);
+        }
+        df_batch_argmax_stage2_kernel<<<B, 128, 0, s>>>(df_am_v, df_am_i, DF_LM_CTAS, out_toks);
+        return;
+    }
+    for (int b = 0; b < B; ++b) {
+        launch_lmhead(w, V, cb4_i1, cb4_sc, x4 + (size_t)b * 128, xsc + (size_t)b * 8, logits_1tok, s);
+        argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, s>>>(logits_1tok, V, s1_am_v, s1_am_i);
+        argmax_stage2_kernel<<<1, 32, 0, s>>>(s1_am_v, s1_am_i, out_toks + b);
+    }
+}
 #include "vq6_offload.cuh"
 #include "vq6_bigpf.cuh"
 
@@ -2007,8 +2062,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_token_id, 4));
     CUDA_CHECK(cudaMalloc(&d_pos, 4));
     float* d_am_val = nullptr; int* d_am_idx = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_am_val, ARGMAX_CTAS * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_am_idx, ARGMAX_CTAS * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_am_val, std::max(ARGMAX_CTAS, 256) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_am_idx, std::max(ARGMAX_CTAS, 256) * sizeof(int)));
 
     // FlashDecoding 32-split scratch buffers (516 KB total!)
     float *d_fd_acc = nullptr, *d_fd_m = nullptr, *d_fd_l = nullptr;
@@ -2536,9 +2591,7 @@ int main(int argc, char** argv) {
 
         if (need_logits) {
             run_hc_mix(final_hc, false);
-            launch_lmhead(d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits, stream);
-            argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
-            argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_token_id);
+            launch_lmhead_argmax(d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits, d_am_val, d_am_idx, d_token_id, stream);
         }
     };
 
@@ -3243,11 +3296,7 @@ int main(int argc, char** argv) {
         // MTP head HC mixer + shared main lm_head -> argmax
         run_mtp_hc_mix(mtp.head_hc, false);
         rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
-        vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
-            V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-            d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
-        argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
-        argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, mtp.d_tok);
+        launch_lmhead_argmax(d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits, d_am_val, d_am_idx, mtp.d_tok, stream);
         int out_id = 0;
         CUDA_CHECK(cudaMemcpyAsync(&out_id, mtp.d_tok, 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3480,11 +3529,7 @@ int main(int argc, char** argv) {
                 launch_vq4(final_hc.up, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_up, stream);
                 hc_mix_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_hn, d_hc_up, d_x);
                 rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
-                vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
-                    V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-                    d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
-                argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
-                argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_token_id);
+                launch_lmhead_argmax(d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits, d_am_val, d_am_idx, d_token_id, stream);
             } else {
                 int tid = r_ids[pos];
                 upload_ple_for_token(tid);
@@ -3584,10 +3629,9 @@ int main(int argc, char** argv) {
                 launch_vq4_batch(B, final_hc.up, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_hc_up, stream);
                 hc_mix_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hn, pf_hc_up, pf_x);
                 rht256_i8_batch_kernel<<<dim3(Q4_H / 256, B), 32, 0, stream>>>(pf_x, Q4_H, d_signs, pf_x_i8, pf_x_sc);
-                vq4_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, stream>>>(
-                    B, V, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-                    d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, dflash.d_lm_am_v, dflash.d_lm_am_i);
-                df_batch_argmax_stage2_kernel<<<B, 128, 0, stream>>>(dflash.d_lm_am_v, dflash.d_lm_am_i, DF_LM_CTAS, dflash.d_lm_toks);
+                launch_lmhead_batch_argmax(
+                    B, d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc,
+                    d_logits, dflash.d_lm_am_v, dflash.d_lm_am_i, d_am_val, d_am_idx, dflash.d_lm_toks, stream);
 
                 int vtok[DF_B] = {};
                 CUDA_CHECK(cudaMemcpyAsync(vtok, dflash.d_lm_toks, (size_t)B * 4, cudaMemcpyDeviceToHost, stream));
@@ -3672,11 +3716,7 @@ int main(int argc, char** argv) {
                     launch_vq4(final_hc.up, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_hc_up, stream);
                     hc_mix_kernel<<<Q4_H / 256, 256, 0, stream>>>(d_hn, d_hc_up, d_x);
                     rht256_i8_kernel<<<Q4_H / 256, 32, 0, stream>>>(d_x, d_signs, d_x_i8, d_x_sc);
-                    vq4_dp4a_gemv_kernel<float><<<(V + 15) / 16, 256, 0, stream>>>(
-                        V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-                        d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits);
-                    argmax_stage1_kernel<<<ARGMAX_CTAS, 256, 0, stream>>>(d_logits, V, d_am_val, d_am_idx);
-                    argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, d_token_id);
+                    launch_lmhead_argmax(d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)d_x_i8, d_x_sc, d_logits, d_am_val, d_am_idx, d_token_id, stream);
                     CUDA_CHECK(cudaMemcpyAsync(&vtok[b], d_token_id, 4, cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                 }
@@ -4618,7 +4658,7 @@ int main(int argc, char** argv) {
                 launch_vq4_batch(B, final_hc.up, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, pf_hc_up, stream);
                 hc_mix_batch_kernel<<<dim3(Q4_H / 256, B), 256, 0, stream>>>(pf_hn, pf_hc_up, pf_x);
                 rht256_i8_batch_kernel<<<dim3(Q4_H / 256, B), 32, 0, stream>>>(pf_x, Q4_H, d_signs, pf_x_i8, pf_x_sc);
-                if (g_sfx_mma && B <= 16) {
+                if (g_sfx_mma && B <= 16 && (d_lm_head.qtype & ~TYPE_U8_BIT) == TYPE_VQ4) {
                     launch_vq4_mma<float>(B, V, Q4_H, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
                                           d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc, sfx_logits, stream);
                     for (int b = 0; b < B; ++b) {
@@ -4626,14 +4666,9 @@ int main(int argc, char** argv) {
                         argmax_stage2_kernel<<<1, 32, 0, stream>>>(d_am_val, d_am_idx, sfx_toks + b);
                     }
                 } else {
-                for (int b0 = 0; b0 < B; b0 += 8) {
-                    int nb = std::min(8, B - b0);
-                    vq4_dp4a_batch_argmax_stage1_kernel<<<DF_LM_CTAS, 256, 0, stream>>>(
-                        nb, V, d_lm_head.s0, d_lm_head.s1, (const uint32_t*)d_lm_head.i0, (const uint32_t*)d_lm_head.i1,
-                        d_cb4_i1, cb4_scale, (const int4*)pf_x_i8 + (size_t)b0 * 128, pf_x_sc + (size_t)b0 * 8,
-                        sfx_am_v + (size_t)b0 * DF_LM_CTAS, sfx_am_i + (size_t)b0 * DF_LM_CTAS);
-                }
-                df_batch_argmax_stage2_kernel<<<B, 128, 0, stream>>>(sfx_am_v, sfx_am_i, DF_LM_CTAS, sfx_toks);
+                    launch_lmhead_batch_argmax(
+                        B, d_lm_head, V, d_cb4_i1, cb4_scale, (const int4*)pf_x_i8, pf_x_sc,
+                        d_logits, sfx_am_v, sfx_am_i, d_am_val, d_am_idx, sfx_toks, stream);
                 }
                 int vtok[PF_MAX_B] = {};
                 CUDA_CHECK(cudaMemcpyAsync(vtok, sfx_toks, (size_t)B * 4, cudaMemcpyDeviceToHost, stream));
